@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_package};
+use wardens_protocol::package::{CLOCK_SKEW, header_cast_at};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -28,7 +28,7 @@ use wardens_protocol::{Digest, ElectionId, WardenId};
 use crate::admission::AdmittedBatch;
 use crate::custody::{AckOutcome, InFlight};
 use crate::error::{HubError, api_error, batch_rejected};
-use crate::sessions::EncodedPush;
+use crate::sessions::{EncodedOffer, EncodedPush};
 use crate::store::{self, HubStoreError};
 use crate::{AppState, now_ms, now_secs};
 
@@ -195,6 +195,19 @@ fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
         .iter()
         .filter(|r| r.1 == Fate::Isolated)
         .map(|r| r.0)
+        .collect()
+}
+
+/// Each of the `nu` committee indices' own ciphertexts out of a batch's per-package `ct`s, in
+/// position order: what that member's offer carries besides the envelopes (SPEC.md "Custody").
+/// A package without one gives an empty entry, which its warden refuses.
+fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
+    (0..usize::from(nu))
+        .map(|i| {
+            (batch_cts.iter())
+                .map(|cts| cts.get(i).cloned().unwrap_or_default())
+                .collect()
+        })
         .collect()
 }
 
@@ -701,15 +714,32 @@ impl Worker {
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
-            let r = self.app.db.read(move |c| store::batch(c, &eid, 0)).await;
-            if let Ok(Some((_, envelopes))) = r
-                && let Some(env) = envelopes.into_iter().next()
-            {
-                batch.push_unchecked(env);
+            let nu = self.params.nu;
+            let r = self
+                .app
+                .db
+                .read(move |c| {
+                    let Some((_, envelopes)) = store::batch(c, &eid, 0)? else {
+                        return Ok(None);
+                    };
+                    let Some(env) = envelopes.into_iter().next() else {
+                        return Ok(None);
+                    };
+                    let d = wardens_protocol::package::pkg_digest(&env.package);
+                    Ok(Some((env, d, store::package_cts(c, &eid, &d, nu)?)))
+                })
+                .await;
+            if let Ok(Some((env, d, cts))) = r {
+                let field = |at: usize| -> [u8; 32] {
+                    let b = env.package.get(at..at + 32).unwrap_or_default();
+                    b.try_into().unwrap_or([0; 32])
+                };
+                let (vid, nonce) = (field(33), field(65));
+                batch.push(env, d, vid, nonce, cts);
             }
         }
         #[cfg(feature = "test-hooks")]
-        if self.app.config.alter_offered_ct
+        if self.app.config.alter_offered_cd
             && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
             && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
@@ -743,30 +773,43 @@ impl Worker {
                 return Ok(isolated(&removed));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the envelopes while it is encoded off the executor (up to 48 MiB);
-            // they move back, and the encoding is kept for members that reconnect.
+            // The offer owns the envelopes and ciphertexts while they are split per member and
+            // encoded off the executor (up to 48 MiB); they move back, and the encoding is kept
+            // for members that reconnect.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
                 prev_head,
                 d_b,
                 envelopes: std::mem::take(&mut batch.envelopes),
+                cts: Vec::new(),
             };
-            let Ok((offer, push)) = tokio::task::spawn_blocking(move || {
-                let push = EncodedPush::new(&offer);
-                (offer, push)
+            let (nu, batch_cts) = (self.params.nu, std::mem::take(&mut batch.cts));
+            #[cfg(feature = "test-hooks")]
+            let alter = self.app.config.alter_offered_ct;
+            let Ok((offer, batch_cts, push)) = tokio::task::spawn_blocking(move || {
+                #[allow(unused_mut)]
+                let mut cts = own_cts(nu, &batch_cts);
+                #[cfg(feature = "test-hooks")]
+                if alter {
+                    cts.iter_mut()
+                        .for_each(|own| crate::hooks::flip_first(own.iter_mut()));
+                }
+                let push = EncodedOffer::new(&offer, &cts);
+                (offer, batch_cts, push)
             })
             .await
             else {
                 let _ = reply.send(Err(api_error(ErrorCode::Internal, "offer encoding failed")));
                 return Ok(Vec::new());
             };
+            batch.cts = batch_cts;
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
             }
             if let Some(push) = &push {
-                for m in &self.params.committee {
-                    self.app.sessions.push_encoded(m, push);
+                for (i, m) in (1..=self.params.nu).zip(&self.params.committee) {
+                    self.app.sessions.push_offer(m, push, i);
                 }
             }
             let t = self.app.config.timeouts;
@@ -860,6 +903,7 @@ impl Worker {
                     voter_id: *batch.voter_ids.get(pos)?,
                     nonce: *batch.nonces.get(pos)?,
                     envelope: batch.envelopes.get(pos)?.clone(),
+                    cts: batch.cts.get(pos)?.clone(),
                 };
                 Some((held, parked.get(d).copied().unwrap_or(0)))
             })
@@ -880,6 +924,7 @@ impl Worker {
                         voter_id: h.voter_id,
                         nonce: h.nonce,
                         envelope: &h.envelope,
+                        cts: &h.cts,
                     };
                     cancelled.extend(store::park(c, &eid, &q, *bits, due)?);
                 }
@@ -1002,12 +1047,12 @@ impl Worker {
 
     /// Offers the next held package of the alone queue; false if none was left.
     async fn readmit_alone(&mut self) -> Result<bool, Stop> {
-        let eid = self.eid;
+        let (eid, nu) = (self.eid, self.params.nu);
         while let Some(d) = self.solo_queue.pop_front() {
             let one = match self
                 .app
                 .db
-                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX))
+                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX, nu))
                 .await
             {
                 Ok(h) => h,
@@ -1023,7 +1068,11 @@ impl Worker {
 
     /// Offers the next window of the queue, cut by count and bytes; false if none was left.
     async fn readmit_window(&mut self) -> Result<bool, Stop> {
-        let (eid, max) = (self.eid, (self.app.config.max_batch as usize).max(1));
+        let (eid, nu, max) = (
+            self.eid,
+            self.params.nu,
+            (self.app.config.max_batch as usize).max(1),
+        );
         while !self.readmit_queue.is_empty() {
             let window: Vec<Digest> = self.readmit_queue.iter().take(max).copied().collect();
             let w2 = window.clone();
@@ -1031,7 +1080,7 @@ impl Worker {
                 .app
                 .db
                 .read(move |c| {
-                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES)
+                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES, nu)
                 })
                 .await
             {
@@ -1070,7 +1119,7 @@ impl Worker {
         }
         let mut batch = AdmittedBatch::with_capacity(held.len());
         for h in held {
-            batch.push(h.envelope, h.digest, h.voter_id, h.nonce);
+            batch.push(h.envelope, h.digest, h.voter_id, h.nonce, h.cts);
         }
         let (tx, rx) = oneshot::channel();
         let isolated = self.submit_inner(batch, tx, true).await?;
@@ -1412,11 +1461,12 @@ impl Worker {
             .write(move |c| {
                 let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
                 for pos in listed {
-                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce)) = (
+                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce), Some(cts)) = (
                         batch.digests.get(pos),
                         batch.envelopes.get(pos),
                         batch.voter_ids.get(pos),
                         batch.nonces.get(pos),
+                        batch.cts.get(pos),
                     ) else {
                         continue;
                     };
@@ -1425,6 +1475,7 @@ impl Worker {
                         voter_id: *voter_id,
                         nonce: *nonce,
                         envelope,
+                        cts,
                     };
                     match store::hold(c, &eid, &q, index, now, max, per_warden)? {
                         store::Hold::Held { cancelled: c } => {
@@ -1492,7 +1543,7 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             let mut sums = base;
             for env in &batch.envelopes {
-                let pkg = parse_package(&params, &env.package)
+                let pkg = wardens_protocol::package::parse_package(&params, &env.package)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
                 sums.add(&pkg)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
@@ -2908,7 +2959,7 @@ impl Worker {
                     .filter(|inf| !inf.acks.contains_key(&index))
                     .and_then(|inf| inf.offer.as_ref())
                 {
-                    self.app.sessions.push_encoded(&id, push);
+                    self.app.sessions.push_offer(&id, push, index);
                 }
             }
             ElectionState::Closing | ElectionState::Tallying => {

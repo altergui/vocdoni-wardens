@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_protocol::admission::{check_cast_at, check_eligibility, check_proof};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, PackageForm};
 use wardens_protocol::params::{Census, ElectionParams};
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
@@ -16,13 +16,16 @@ const MAX_ADMIT_THREADS: usize = wardens_protocol::validator::MAX_PROOF_THREADS;
 const MIN_CHUNK: usize = 8;
 
 /// An admitted batch, in submission order. Each envelope keeps its voter key and signature,
-/// which every warden checks again; `digests`, `voter_ids` and `nonces` follow its order.
+/// which every warden checks again, and holds the public form of its package; `cts` holds that
+/// package's ciphertexts `ct_1..ct_ν`, which only the hub keeps (SPEC.md "Custody").
+/// `digests`, `voter_ids`, `nonces` and `cts` follow the envelopes' order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
     pub envelopes: Vec<BallotEnvelope>,
     pub digests: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
+    pub cts: Vec<Vec<Vec<u8>>>,
 }
 
 impl AdmittedBatch {
@@ -32,6 +35,7 @@ impl AdmittedBatch {
             digests: Vec::with_capacity(n),
             voter_ids: Vec::with_capacity(n),
             nonces: Vec::with_capacity(n),
+            cts: Vec::with_capacity(n),
         }
     }
 
@@ -47,10 +51,11 @@ impl AdmittedBatch {
             .envelopes
             .into_iter()
             .zip(old.digests)
-            .zip(old.voter_ids.into_iter().zip(old.nonces));
-        for ((env, d), (vid, nonce)) in rows {
+            .zip(old.voter_ids.into_iter().zip(old.nonces))
+            .zip(old.cts);
+        for (((env, d), (vid, nonce)), cts) in rows {
             if keep(&d) {
-                self.push(env, d, vid, nonce);
+                self.push(env, d, vid, nonce, cts);
             }
         }
     }
@@ -61,26 +66,30 @@ impl AdmittedBatch {
         digest: Digest,
         voter_id: VoterId,
         nonce: [u8; 32],
+        cts: Vec<Vec<u8>>,
     ) {
         self.envelopes.push(env);
         self.digests.push(digest);
         self.voter_ids.push(voter_id);
         self.nonces.push(nonce);
+        self.cts.push(cts);
     }
 
     /// Test hook of a dishonest hub that skips admission: nothing is checked.
     #[cfg(feature = "test-hooks")]
-    pub fn unchecked(envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
+    pub fn unchecked(params: &ElectionParams, envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
         let mut b = AdmittedBatch::with_capacity(envelopes.len());
         for env in envelopes {
-            b.push_unchecked(env);
+            b.push_unchecked(params, env);
         }
         b
     }
 
-    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes.
+    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes, its
+    /// full-form package split into the public form and its ciphertexts. A package that does not
+    /// parse is kept as is, with the digest of its raw bytes and no ciphertext.
     #[cfg(feature = "test-hooks")]
-    pub fn push_unchecked(&mut self, env: BallotEnvelope) {
+    pub fn push_unchecked(&mut self, params: &ElectionParams, mut env: BallotEnvelope) {
         let field = |at: usize| {
             env.package
                 .get(at..at + 32)
@@ -88,8 +97,19 @@ impl AdmittedBatch {
                 .unwrap_or([0; 32])
         };
         let (vid, nonce) = (field(33), field(65));
-        let digest = wardens_protocol::package::pkg_digest(&env.package);
-        self.push(env, digest, vid, nonce);
+        let (digest, cts) =
+            match wardens_protocol::package::parse_full_package(params, &env.package) {
+                Ok(full) => {
+                    env.package = full.package.to_bytes();
+                    let cts = full.cts.iter().map(|c| c.as_bytes().to_vec()).collect();
+                    (full.package.digest(), cts)
+                }
+                Err(_) => (
+                    wardens_protocol::package::pkg_digest(&env.package),
+                    Vec::new(),
+                ),
+            };
+        self.push(env, digest, vid, nonce, cts);
     }
 }
 
@@ -109,17 +129,26 @@ pub fn admit_owned(
     let mut batch = AdmittedBatch::with_capacity(envelopes.len());
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
-    for (pos, (env, res)) in envelopes.into_iter().zip(checked).enumerate() {
+    for (pos, (mut env, res)) in envelopes.into_iter().zip(checked).enumerate() {
         let pos = u32::try_from(pos).unwrap_or(u32::MAX);
         match res {
             Err(e) => errors.push((pos, e)),
-            Ok((digest, vid, nonce)) => {
+            Ok(Admitted {
+                digest,
+                voter_id: vid,
+                nonce,
+                public,
+                cts,
+            }) => {
                 if !seen_digests.insert(digest) {
                     errors.push((pos, AdmissionError::DuplicatePackage));
                 } else if !seen_nonces.insert((vid, nonce)) {
                     errors.push((pos, AdmissionError::ReusedNonce));
                 } else {
-                    batch.push(env, digest, vid, nonce);
+                    // The envelope goes on in the public form, nothing else changed; the
+                    // ciphertexts stay with the hub (SPEC.md "Custody").
+                    env.package = public;
+                    batch.push(env, digest, vid, nonce, cts);
                 }
             }
         }
@@ -131,7 +160,18 @@ pub fn admit_owned(
     }
 }
 
-type Checked = Result<(Digest, VoterId, [u8; 32]), AdmissionError>;
+/// What admission keeps of one envelope that passed: its digest, voter id and nonce, its
+/// package's public form and its ciphertexts.
+#[derive(Debug, PartialEq, Eq)]
+struct Admitted {
+    digest: Digest,
+    voter_id: VoterId,
+    nonce: [u8; 32],
+    public: Vec<u8>,
+    cts: Vec<Vec<u8>>,
+}
+
+type Checked = Result<Admitted, AdmissionError>;
 
 /// Extra admission threads alive across all batches, capped at the core count so concurrent
 /// admissions neither oversubscribe the cores nor multiply OS threads per batch.
@@ -211,11 +251,17 @@ fn check_one(
     env: &BallotEnvelope,
     now: u64,
 ) -> Checked {
-    let e = check_eligibility(params, census, env)?;
+    let e = check_eligibility(params, census, env, PackageForm::Full)?;
     check_cast_at(e.package.cast_at, now)?;
     check_proof(params, validator, &e, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;
-    Ok((e.digest, e.package.voter_id, e.package.nonce))
+    Ok(Admitted {
+        digest: e.digest,
+        voter_id: e.package.voter_id,
+        nonce: e.package.nonce,
+        public: e.package.to_bytes(),
+        cts: e.cts.iter().map(|c| c.as_bytes().to_vec()).collect(),
+    })
 }
 
 #[cfg(test)]

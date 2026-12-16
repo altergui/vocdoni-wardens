@@ -27,7 +27,8 @@ specifies how it works.
 - Census or CSP eligibility, public weights, revotes (the ballot with the latest signed cast time
   counts) and a voter cap.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
-- Custody: wardens store and sign for every batch, and a restarted warden catches up and checks.
+- Custody: wardens store and sign for every batch, each with only its own ciphertext of each
+  package (the log is public and holds none), and a restarted warden catches up and checks.
 
 ## Getting started
 
@@ -126,6 +127,9 @@ allowlist and live-election caps (`--max-live-elections-per-organizer`, default 
 through [the SDK](#using-the-sdk); there is no CLI for that besides the simulator. A new release
 refuses an old database, so start it from a new data directory, and never replace a warden while
 an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)).
+The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
+hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
+not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
 
 ## Running a verified deployment
 

@@ -139,6 +139,7 @@ fn pkg(tag: u8) -> PackageRow {
         nonce: Some([tag.wrapping_add(200); 32]),
         cast_at: 0,
         bytes: vec![tag; 8],
+        own_ct: vec![tag; 1088],
     }
 }
 
@@ -373,12 +374,12 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 to 12 databases are refused and left untouched; 13 keys the packages validated in
-/// time for a late re-admission by voter.
+/// Version 7 to 13 databases are refused and left untouched; 14 stores the public form of each
+/// package and this warden's own ciphertexts apart.
 #[test]
-fn schema_7_to_12_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 13);
-    for old in [7i64, 8, 9, 10, 11, 12] {
+fn schema_7_to_13_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 14);
+    for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());
@@ -509,7 +510,15 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     let mut conn = node_with_election(&dir, eid);
     let genesis = [0xAA; 32];
     // Two packages NACKed at custody (quarantined), then one logged package.
-    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8]), ([9; 32], vec![9])]).unwrap();
+    quarantine_packages(
+        &mut conn,
+        &eid,
+        &[
+            ([8; 32], vec![8], vec![8; 1088]),
+            ([9; 32], vec![9], vec![9; 1088]),
+        ],
+    )
+    .unwrap();
     store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)], u32::MAX).unwrap();
     assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
     queue_complaints(&mut conn, &eid, &[(0, 0, [2; 32])]).unwrap();
@@ -766,6 +775,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         nonce: Some([tag; 32]),
         cast_at,
         bytes: vec![tag; 8],
+        own_ct: vec![tag; 1088],
     };
     // Voter 1's package 2 commits: 1 and 2 go, the newer 3 stays.
     let genesis = [0xAA; 32];
@@ -809,4 +819,230 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     assert!(validated_of(&conn, 2).is_empty());
     assert_eq!(validated_of(&conn, 3), vec![5]);
     assert!(all_validated(&conn, &eid, &[[3; 32], [5; 32]]).unwrap());
+}
+
+/// Bytes of the warden database and its journal.
+fn db_bytes(dir: &std::path::Path) -> Vec<u8> {
+    ["warden.db", "warden.db-wal"]
+        .iter()
+        .filter_map(|f| std::fs::read(dir.join(f)).ok())
+        .flatten()
+        .collect()
+}
+
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// SPEC.md "Custody": the seed destruction deletes this warden's own ciphertexts in its
+/// transaction, overwritten in the file and the journal; no delayed custody, catch-up,
+/// quarantine or repair write brings one back, each refused as `Destroyed`.
+#[test]
+fn destruction_deletes_the_own_ciphertexts_and_no_write_brings_them_back() {
+    let dir = tmpdir("destroy_own_cts");
+    let eid = [5u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[7; 32],
+        &[2; 32],
+        &[pkg(2), pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
+    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8], vec![8; 1088])]).unwrap();
+    let count = |c: &rusqlite::Connection, t: &str| -> i64 {
+        c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (2, 1)
+    );
+    assert!(holds(&db_bytes(&dir), &[3; 1088]), "stored before");
+    mark_destroyed(&mut conn, &eid).unwrap();
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (0, 0)
+    );
+    for ct in [[2u8; 1088], [3; 1088], [8; 1088]] {
+        assert!(!holds(&db_bytes(&dir), &ct), "erased from the file");
+    }
+    assert!(secrets_destroyed(&conn, &eid).unwrap());
+    let destroyed = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Destroyed(_)));
+    assert!(destroyed(store_pending(
+        &mut conn,
+        &eid,
+        1,
+        &[7; 32],
+        &[4; 32],
+        &[pkg(4)],
+        u32::MAX
+    )));
+    let entry = wardens_protocol::batch::LogEntryInfo {
+        batch_no: 1,
+        prev_head: [7; 32],
+        d_b: [9; 32],
+        k: 1,
+        cert: wardens_protocol::batch::CustodyCertificate {
+            election_id: eid,
+            batch_no: 1,
+            prev_head: [7; 32],
+            d_b: [9; 32],
+            k: 1,
+            acks: vec![],
+        },
+        log_head: [11; 32],
+    };
+    assert!(destroyed(store_committed(
+        &mut conn,
+        &eid,
+        &entry,
+        &[pkg(9)],
+        u32::MAX
+    )));
+    assert!(destroyed(quarantine_packages(
+        &mut conn,
+        &eid,
+        &[([10; 32], vec![10], vec![10; 1088])]
+    )));
+    assert!(destroyed(repair_own_cts(
+        &mut conn,
+        &eid,
+        0,
+        &[(0, vec![2; 1088])]
+    )));
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (0, 0)
+    );
+    // The same writes into a live election of the same store succeed: the refusals above are
+    // the destruction's.
+    let live = [6u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![live.as_slice()],
+    )
+    .unwrap();
+    store_pending(&mut conn, &live, 0, &[7; 32], &[4; 32], &[pkg(4)], u32::MAX).unwrap();
+    assert_eq!(count(&conn, "own_cts"), 1);
+    let entry = wardens_protocol::batch::LogEntryInfo {
+        batch_no: 0,
+        ..entry
+    };
+    store_committed(&mut conn, &live, &entry, &[pkg(9)], u32::MAX).unwrap();
+    quarantine_packages(&mut conn, &live, &[([10; 32], vec![10], vec![10; 1088])]).unwrap();
+    conn.execute("DELETE FROM own_cts", []).unwrap();
+    repair_own_cts(&mut conn, &live, 0, &[(0, vec![9; 1088])]).unwrap();
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (1, 1)
+    );
+    // Idempotent.
+    mark_destroyed(&mut conn, &eid).unwrap();
+}
+
+/// A database whose election was destroyed with its own ciphertexts still there (a run that
+/// stopped half way) loses them when it is opened again, and opening twice is harmless.
+#[test]
+fn opening_sweeps_the_own_ciphertexts_of_destroyed_elections() {
+    let dir = tmpdir("sweep_own_cts");
+    let (live, gone) = ([6u8; 32], [7u8; 32]);
+    let mut conn = node_with_election(&dir, live);
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![gone.as_slice()],
+    )
+    .unwrap();
+    store_pending(&mut conn, &live, 0, &[7; 32], &[2; 32], &[pkg(2)], u32::MAX).unwrap();
+    store_pending(&mut conn, &gone, 0, &[7; 32], &[3; 32], &[pkg(3)], u32::MAX).unwrap();
+    conn.execute(
+        "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
+        params![gone.as_slice()],
+    )
+    .unwrap();
+    let left = |c: &rusqlite::Connection, e: &[u8; 32]| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM own_cts WHERE election_id = ?1",
+            params![e.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((left(&conn, &live), left(&conn, &gone)), (1, 1));
+    drop(conn);
+    for _ in 0..2 {
+        let conn = open(&dir.join("warden.db")).unwrap();
+        assert_eq!((left(&conn, &live), left(&conn, &gone)), (1, 0));
+    }
+}
+
+/// SPEC.md "Secrets and backups": a reader that keeps the WAL from truncating, or a failed
+/// checkpoint or `secure_delete` restore, leaves the committed destruction as it is, and
+/// `mark_destroyed` reports it done.
+#[test]
+fn a_destruction_stands_whatever_the_wal_checkpoint_gives() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tmpdir("destroy_checkpoint");
+    let (held, denied) = ([8u8; 32], [9u8; 32]);
+    let mut conn = node_with_election(&dir, held);
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![denied.as_slice()],
+    )
+    .unwrap();
+    conn.busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    store_pending(&mut conn, &held, 0, &[7; 32], &[2; 32], &[pkg(2)], u32::MAX).unwrap();
+    store_pending(
+        &mut conn,
+        &denied,
+        0,
+        &[7; 32],
+        &[3; 32],
+        &[pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
+    let reader = rusqlite::Connection::open(dir.join("warden.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let n: i64 = reader
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    mark_destroyed(&mut conn, &held).unwrap();
+    assert!(std::fs::metadata(dir.join("warden.db-wal")).unwrap().len() > 0);
+    let secure: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(secure, 0);
+    drop(reader);
+    // A checkpoint error and a failed restore after the commit.
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            ..
+        } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name: "secure_delete",
+            pragma_value: Some(v),
+        } if v.eq_ignore_ascii_case("off") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    mark_destroyed(&mut conn, &denied).unwrap();
+    drop(conn);
+    let conn = rusqlite::Connection::open(dir.join("warden.db")).unwrap();
+    for eid in [held, denied] {
+        assert!(secrets_destroyed(&conn, &eid).unwrap());
+    }
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

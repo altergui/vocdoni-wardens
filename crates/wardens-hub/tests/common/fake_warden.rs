@@ -98,6 +98,9 @@ impl Default for Behavior {
     }
 }
 
+/// Packages (public form), each with this warden's own ciphertext.
+type Held = Vec<(Vec<u8>, Vec<u8>)>;
+
 struct Elec {
     params: ElectionParams,
     index: u8,
@@ -106,8 +109,9 @@ struct Elec {
     key: WardenElectionKey,
     /// The `X` of the acked freeze request.
     frozen: Option<ExclusionSet>,
-    pending: BTreeMap<u32, (Digest, Vec<Vec<u8>>)>,
-    committed: BTreeMap<u32, Vec<Vec<u8>>>,
+    /// Offered packages, by batch.
+    pending: BTreeMap<u32, (Digest, Held)>,
+    committed: BTreeMap<u32, Held>,
 }
 
 struct Shared {
@@ -397,10 +401,13 @@ fn observe(s: &Shared, msg: &HubToWarden) {
             batch_no,
             d_b,
             envelopes,
+            cts,
             ..
         } => {
             if let Some(e) = els.get_mut(election_id) {
-                let packages = envelopes.iter().map(|e| e.package.clone()).collect();
+                let packages = (envelopes.iter().map(|e| e.package.clone()))
+                    .zip(cts.iter().cloned())
+                    .collect();
                 e.pending.insert(*batch_no, (*d_b, packages));
             }
         }
@@ -466,9 +473,10 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 let els = s.elections.lock().unwrap();
                 (els.get(&election_id)?.index, packages.len() as u32)
             };
+            let digest = |p: &[u8]| pkg_digest(p);
             let mut bad: Vec<Digest> = packages
                 .iter()
-                .map(|p| pkg_digest(p))
+                .map(|p| digest(p))
                 .filter(|d| b.nack.contains(d))
                 .collect();
             if b.nack_one_at_a_time {
@@ -494,11 +502,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 .unwrap();
                 return Some(WardenToHub::CustodyNack(nack));
             }
-            if !b.ack
-                || packages
-                    .iter()
-                    .any(|p| b.silent_for.contains(&pkg_digest(p)))
-            {
+            if !b.ack || packages.iter().any(|p| b.silent_for.contains(&digest(p))) {
                 return None;
             }
             let (mut d_b, mut index) = (d_b, index);
@@ -629,9 +633,9 @@ fn aggregate(
     let mut log = Vec::new();
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
-        for (pos, bytes) in pkgs.iter().enumerate() {
+        for (pos, (bytes, ct)) in pkgs.iter().enumerate() {
             let pkg = parse_package(&e.params, bytes).ok()?;
-            let d = pkg_digest(bytes);
+            let d = pkg.digest();
             log.push(LoggedPackage {
                 batch_no: *bn,
                 position: pos as u32,
@@ -639,7 +643,7 @@ fn aggregate(
                 digest: d,
                 cast_at: pkg.cast_at,
             });
-            by_digest.insert(d, pkg);
+            by_digest.insert(d, (pkg, wardens_crypto::Ciphertext::from_slice(ct).ok()?));
         }
     }
     let dk = KemDecapsKey::from_seed(&e.seed);
@@ -649,8 +653,8 @@ fn aggregate(
     }
     let mut sum = OpeningSum::new(usize::from(e.params.num_fields));
     for p in &counted {
-        let pkg = by_digest.get(&p.digest)?;
-        let opening = check_share(&e.params, &e.matrix, e.index, &dk, pkg).ok()?;
+        let (pkg, ct) = by_digest.get(&p.digest)?;
+        let opening = check_share(&e.params, &e.matrix, e.index, &dk, pkg, ct).ok()?;
         sum.add(&opening).ok()?;
     }
     Some((counted_set_digest(&e.params.election_id, &counted), sum))

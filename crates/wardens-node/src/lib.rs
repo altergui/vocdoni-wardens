@@ -46,8 +46,10 @@ use wardens_protocol::complaint::{
     ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
 };
 use wardens_protocol::credential::CspPublicKey;
+use wardens_protocol::error::{OpenError, PackageError};
 use wardens_protocol::package::{
-    BallotEnvelope, PACKAGE_VERSION, Package, PackageLayout, check_share, parse_package,
+    BallotEnvelope, PACKAGE_VERSION, Package, PackageForm, PackageLayout, check_share,
+    kem_ct_digest, parse_package,
 };
 use wardens_protocol::params::{
     Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, MAX_TALLY_DEADLINE,
@@ -150,44 +152,91 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| NodeError::Join(e.to_string()))?
 }
 
-/// Whether one package opens toward warden `index`; `false` (parse or check failure) is
-/// `bad_transport`. The opening is dropped, and so zeroized, before this returns.
+/// The form of the packages of an offer or a caught-up batch: the public one, as logged
+/// (SPEC.md "Ballot package").
+pub(crate) const OFFER_FORM: PackageForm = PackageForm::Public;
+
+/// A stored package, parsed: the public form.
+pub(crate) fn parse_stored(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+    parse_package(params, bytes)
+}
+
+/// Whether a stored package opens toward warden `index` with `ct`: `Some(false)` is
+/// `bad_transport`, `None` a `ct` not bound to `cd_i` (a fault that says nothing of the voter,
+/// SPEC.md "Custody"). `unbound` is the `skip_ct_check` kill switch, read with `test-hooks` only.
 pub(crate) fn check_one(
     params: &ElectionParams,
     matrix: &Matrix,
     index: u8,
     dk: &KemDecapsKey,
     bytes: &[u8],
-) -> bool {
-    parse_package(params, bytes)
-        .is_ok_and(|pkg| check_share(params, matrix, index, dk, &pkg).is_ok())
+    ct: &[u8],
+    unbound: bool,
+) -> Option<bool> {
+    let ct = Ciphertext::from_slice(ct).ok()?;
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    let Ok(mut pkg) = parse_stored(params, bytes) else {
+        return Some(false);
+    };
+    #[cfg(feature = "test-hooks")]
+    if unbound
+        && let Some(cd) = usize::from(index)
+            .checked_sub(1)
+            .and_then(|i| pkg.cds.get_mut(i))
+    {
+        *cd = kem_ct_digest(&ct);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = unbound;
+    match check_share(params, matrix, index, dk, &pkg, &ct) {
+        Ok(_) => Some(true),
+        Err(OpenError::CtMismatch) => None,
+        Err(_) => Some(false),
+    }
 }
 
-/// The opening of warden `index`'s slot of a stored package, parsing only the header and that
-/// slot (SPEC.md "Tally"): the same result as [`check_share`] on the full parse for a package
-/// that passed admission or catch-up, which validate every slot. `None` if it does not open.
+/// Warden `index`'s opening of a stored public-form package, parsing only the header and that
+/// slot: as [`check_share`] for a package that passed admission or catch-up (SPEC.md "Tally").
+/// `CtMismatch` if `ct` is not bound to `cd_i`; `None` if the slot does not open.
 pub fn open_own_slot(
     params: &ElectionParams,
     matrix: &Matrix,
     index: u8,
     dk: &KemDecapsKey,
     bytes: &[u8],
-) -> Option<Opening> {
+    ct: &[u8],
+) -> Result<Option<Opening>, OpenError> {
     let layout = PackageLayout::new(params);
-    if bytes.len() != layout.len() || bytes.first() != Some(&PACKAGE_VERSION) {
-        return None;
+    if bytes.len() != layout.public_len() || bytes.first() != Some(&PACKAGE_VERSION) {
+        return Ok(None);
     }
     let header = |r: std::ops::Range<usize>| -> Option<[u8; 32]> { bytes.get(r)?.try_into().ok() };
-    let (eid, voter, nonce) = (header(1..33)?, header(33..65)?, header(65..97)?);
-    let weight = u64::from_le_bytes(bytes.get(97..105)?.try_into().ok()?);
+    let (Some(eid), Some(voter), Some(nonce), Some(weight), Some(cd)) = (
+        header(1..33),
+        header(33..65),
+        header(65..97),
+        bytes.get(97..105).and_then(|w| w.try_into().ok()),
+        layout.cd_range(index).and_then(|r| bytes.get(r)),
+    ) else {
+        return Ok(None);
+    };
+    let weight = u64::from_le_bytes(weight);
     if eid != params.election_id || !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
-        return None;
+        return Ok(None);
     }
-    let ct = Ciphertext::from_slice(bytes.get(layout.ct_range(index)?)?).ok()?;
-    let (t0, t1) = (layout.t0_range(index)?, layout.t1_range(index)?);
-    let c = Commitment::read(bytes.get(t0.start..t1.end)?, layout.nf).ok()?;
+    let ct = Ciphertext::from_slice(ct).map_err(|_| OpenError::CtMismatch)?;
+    if cd != kem_ct_digest(&ct).as_slice() {
+        return Err(OpenError::CtMismatch);
+    }
+    let (Some(t0), Some(t1)) = (layout.public_t0_range(index), layout.public_t1_range(index))
+    else {
+        return Ok(None);
+    };
+    let Some(Ok(c)) = (bytes.get(t0.start..t1.end)).map(|b| Commitment::read(b, layout.nf)) else {
+        return Ok(None);
+    };
     let seed = lattice_seed(&dk.decaps(&ct), &ballot_ctx(&eid, &voter, &nonce), index);
-    check(matrix, &seed, &c)
+    Ok(check(matrix, &seed, &c))
 }
 
 /// The final packages of a manifest log that do not open here, by digest.
@@ -284,6 +333,14 @@ impl Core {
 
     pub(crate) fn is_dead(&self) -> bool {
         *self.dead.borrow()
+    }
+
+    /// The `skip_ct_check` test hook; always false without `test-hooks`.
+    pub(crate) fn ct_check_off(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.skip_ct_check;
+        #[cfg(not(feature = "test-hooks"))]
+        false
     }
 
     /// The election's lattice matrix, expanded on first use (about 1 ms) and cached.
@@ -508,14 +565,26 @@ impl Core {
         let (params, index) = (&row.params, row.my_index);
         let matrix = self.matrix(params)?;
         let prove = |q: &store::QueuedComplaint| -> Result<Vec<u8>, Failed> {
-            let bytes = self
-                .with_db(|c| match q.at {
-                    Some((n, pos)) => store::package_bytes(c, eid, n, pos),
-                    None => store::quarantined_bytes(c, eid, &q.digest),
+            let (bytes, ct) = self
+                .with_db(|c| {
+                    Ok(match q.at {
+                        Some((n, pos)) => (
+                            store::package_bytes(c, eid, n, pos)?,
+                            store::own_ct(c, eid, n, pos)?,
+                        ),
+                        None => (
+                            store::quarantined_bytes(c, eid, &q.digest)?,
+                            store::quarantined_ct(c, eid, &q.digest)?,
+                        ),
+                    })
                 })
-                .map_err(|e| Failed::Retry(e.to_string()))?
-                .ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
-            let pkg = parse_package(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
+                .map_err(|e| Failed::Retry(e.to_string()))?;
+            let bytes = bytes.ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
+            // SPEC.md "Custody": no complaint without this warden's own, bound ciphertext.
+            let ct = ct
+                .and_then(|ct| Ciphertext::from_slice(&ct).ok())
+                .ok_or_else(|| Failed::Retry("own ciphertext missing".into()))?;
+            let pkg = parse_stored(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
             let blob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _slot = self.budget.acquire();
@@ -524,11 +593,20 @@ impl Core {
                 let seed = self
                     .load_seed(&row)
                     .map_err(|e| Failed::Retry(e.to_string()))?;
-                self.complaint_blob(prover.as_ref(), params, &matrix, index, &seed, &ek, &pkg)
-                    .map_err(|e| match e {
-                        ComplaintError::Opens => Failed::Opens,
-                        e => Failed::Retry(e.to_string()),
-                    })
+                self.complaint_blob(
+                    prover.as_ref(),
+                    params,
+                    &matrix,
+                    index,
+                    &seed,
+                    &ek,
+                    &pkg,
+                    &ct,
+                )
+                .map_err(|e| match e {
+                    ComplaintError::Opens => Failed::Opens,
+                    e => Failed::Retry(e.to_string()),
+                })
             }))
             .map_err(|_| Failed::Retry("complaint prover panicked".into()))??;
             if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
@@ -576,17 +654,18 @@ impl Core {
         seed: &KemSeed,
         ek: &[u8],
         pkg: &Package,
+        ct: &Ciphertext,
     ) -> Result<Vec<u8>, ComplaintError> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.list_openable || self.hooks.nack_openable {
-            let (ct, ctx, _) = wardens_protocol::complaint::complaint_inputs(index, pkg)
+            let (_, ctx, _) = wardens_protocol::complaint::complaint_inputs(index, pkg)
                 .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
             let (claim, proof) = prover.prove(params, index, seed, ek, ct, &ctx)?;
             return Ok(wardens_protocol::complaint::encode_complaint(
-                &claim, &proof,
+                &claim, ct, &proof,
             ));
         }
-        prove_complaint(prover, params, matrix, index, seed, ek, pkg)
+        prove_complaint(prover, params, matrix, index, seed, ek, pkg, ct)
     }
 
     /// Opens the unopened packages of `batch` (or all) and persists only `ok | bad_transport` (D8):
@@ -621,12 +700,33 @@ impl Core {
                 }
             };
             let mut results = Vec::with_capacity(rows.len());
+            let mut unbound = Vec::new();
             for p in rows {
                 let t = Instant::now();
-                let ok = check_one(&row.params, matrix, row.my_index, dk, &p.bytes);
+                let ok = check_one(
+                    &row.params,
+                    matrix,
+                    row.my_index,
+                    dk,
+                    &p.bytes,
+                    &p.ct,
+                    self.ct_check_off(),
+                );
                 self.metrics.opened(t.elapsed());
-                let status = if ok { Status::Ok } else { Status::BadTransport };
-                results.push((p.batch_no, p.position, p.digest, status));
+                match ok {
+                    Some(ok) => {
+                        let status = if ok { Status::Ok } else { Status::BadTransport };
+                        results.push((p.batch_no, p.position, p.digest, status));
+                    }
+                    None => unbound.push((p.batch_no, p.position)),
+                }
+            }
+            // A stored ciphertext that no longer hashes to its cd_i is dropped for a repair; its
+            // package stays unopened (SPEC.md "Custody").
+            for (n, pos) in unbound {
+                tracing::error!(election = %hex32(eid), batch = n, position = pos,
+                    "stored own ciphertext does not match its package; dropped for a repair");
+                self.with_db(|c| store::drop_own_ct(c, eid, n, pos))?;
             }
             self.with_db(|c| store::set_statuses(c, eid, &results))?;
             if row.params.verified() {
@@ -687,7 +787,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
         | HubToWarden::Error { .. }
-        | HubToWarden::Chunk(_) => None,
+        | HubToWarden::Chunk(_)
+        | HubToWarden::Ciphertexts { .. } => None,
     }
 }
 
@@ -920,9 +1021,18 @@ impl<A: HubApi> Node<A> {
                 prev_head,
                 d_b,
                 envelopes,
+                cts,
             } => {
-                self.on_custody_offer(election_id, batch_no, prev_head, d_b, envelopes, received)
-                    .await
+                self.on_custody_offer(
+                    election_id,
+                    batch_no,
+                    prev_head,
+                    d_b,
+                    envelopes,
+                    cts,
+                    received,
+                )
+                .await
             }
             HubToWarden::BatchCommitted {
                 election_id,
@@ -971,7 +1081,9 @@ impl<A: HubApi> Node<A> {
                 .await
                 .map(|()| (Outcome::Reply(WardenToHub::Ok), None)),
             // Responses to warden-initiated frames: never answered (preflight F1 rule 7).
-            HubToWarden::Ok | HubToWarden::Error { .. } => return (None, None),
+            HubToWarden::Ok | HubToWarden::Error { .. } | HubToWarden::Ciphertexts { .. } => {
+                return (None, None);
+            }
             HubToWarden::Challenge { .. }
             | HubToWarden::SessionAccepted { .. }
             | HubToWarden::Chunk(_) => Err(NodeError::refused(

@@ -9,8 +9,9 @@ use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
+use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
+use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -95,6 +96,16 @@ CREATE TABLE IF NOT EXISTS log_packages (
     UNIQUE (election_id, voter_id, nonce),
     FOREIGN KEY (election_id, batch_no) REFERENCES log_entries(election_id, batch_no)
 ) STRICT;
+
+-- The private ciphertexts ct_1..ct_nu of each logged or held package: offered and fetched only
+-- by their own warden over its session, never served on a public route (SPEC.md "Custody").
+CREATE TABLE IF NOT EXISTS cts (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, pkg_digest, idx)
+) STRICT, WITHOUT ROWID;
 
 -- D7.8 rule 1: single row per election, immutable.
 CREATE TABLE IF NOT EXISTS manifests (
@@ -322,6 +333,18 @@ BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
 WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
+-- SPEC.md "Custody": an election's ciphertexts go in the transaction that records its terminal
+-- state, a held package's when it is dropped or rejected, and none is written afterwards.
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_not_held AFTER UPDATE OF state ON quarantine
+WHEN NEW.state IN ('dropped', 'rejected')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id AND pkg_digest = NEW.pkg_digest; END;
+CREATE TRIGGER IF NOT EXISTS cts_live_only BEFORE INSERT ON cts
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state IN ('key_ceremony', 'ready', 'closing', 'tallying'))
+BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); END;
 CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
 BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
 -- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
@@ -375,8 +398,58 @@ pub enum HubStoreError {
     CastAtBehind { digest: Digest, min: u64 },
 }
 
+/// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot
+/// package").
+pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+    parse_package(params, bytes)
+}
+
+/// Stores package `digest`'s ciphertexts `cts[i - 1]`, in the caller's transaction.
+fn insert_cts(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &[u8],
+    digest: &Digest,
+    cts: &[Vec<u8>],
+) -> Result<(), HubStoreError> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (i, ct) in (1u8..).zip(cts) {
+        stmt.execute(params![eid, digest.as_slice(), i, ct])?;
+    }
+    Ok(())
+}
+
+/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order. Anything
+/// but exactly indices `1..=nu` is corruption: a gap would hand a ciphertext to the wrong warden.
+pub fn package_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    nu: u8,
+) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT idx, ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::with_capacity(usize::from(nu));
+    for (want, row) in (1i64..).zip(rows) {
+        let (idx, ct) = row?;
+        if idx != want {
+            return Err(HubStoreError::Corrupt("package ciphertext index gap"));
+        }
+        out.push(ct);
+    }
+    if out.len() != usize::from(nu) {
+        return Err(HubStoreError::Corrupt("package ciphertext count"));
+    }
+    Ok(out)
+}
+
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 15;
+pub const HUB_SCHEMA_VERSION: i64 = 16;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -386,7 +459,8 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     conn.pragma_update(None, "page_size", 16384)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // The hub stores only public data, so freed pages need not be zeroed.
+    // Zeroing freed pages costs writes; the deletion of an election's ciphertexts turns it on
+    // for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -406,7 +480,54 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
         }
     }
     tx.commit()?;
+    // Before anything is served: the ciphertexts of elections already terminal are deleted,
+    // whatever stopped an earlier run before it did (idempotent).
+    erasing(&mut conn, |tx| {
+        tx.execute(
+            &format!(
+                "DELETE FROM cts WHERE election_id NOT IN
+                 (SELECT election_id FROM elections WHERE state IN {LIVE_STATES})"
+            ),
+            [],
+        )?;
+        Ok(())
+    })?;
     Ok(conn)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL: what
+/// `f` frees is zeroed. Best effort: unallocated page space, remapped flash blocks, snapshots
+/// and backups keep what they hold (SPEC.md "Secrets and backups").
+fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
+) -> Result<T, HubStoreError> {
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(HubStoreError::from)
+        .and_then(|tx| {
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        });
+    // The committed outcome stands whatever the housekeeping gives. Column 0 is 1 when an open
+    // reader kept the WAL from truncating: it then holds the deleted bytes until a later checkpoint.
+    if out.is_ok() {
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(0) => {}
+            Ok(_) => {
+                tracing::warn!("WAL not truncated after a ciphertext deletion: a reader holds it")
+            }
+            Err(e) => tracing::warn!(error = %e, "WAL not truncated after a ciphertext deletion"),
+        }
+    }
+    if let Err(e) = conn.pragma_update(None, "secure_delete", "OFF") {
+        tracing::warn!(error = %e, "secure_delete left on after a ciphertext deletion");
+    }
+    out
 }
 
 fn state_of(conn: &Connection, eid: &ElectionId) -> Result<ElectionState, HubStoreError> {
@@ -851,12 +972,14 @@ pub enum Hold {
     WardenCap,
 }
 
-/// One package to hold, with what a warden needs to check it again at re-admission.
+/// One package to hold, with what a warden needs to check it again at re-admission and the
+/// ciphertexts each warden is offered then.
 pub struct QuarantineIn<'a> {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: &'a BallotEnvelope,
+    pub cts: &'a [Vec<u8>],
 }
 
 impl QuarantineIn<'_> {
@@ -996,6 +1119,9 @@ fn insert_held(
             offered
         ],
     )?;
+    if !later {
+        insert_cts(tx, eid.as_slice(), &q.digest, q.cts)?;
+    }
     let held: i64 = tx
         .prepare_cached(
             "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
@@ -1023,13 +1149,15 @@ pub fn rejected_count(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
-/// A held package's voter, nonce and envelope (ballot proof included), for re-admission.
+/// A held package's voter, nonce, envelope (ballot proof included) and ciphertexts, for
+/// re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
+    pub cts: Vec<Vec<u8>>,
 }
 
 /// Digests of the packages held since `before` (unix ms) or earlier, oldest first.
@@ -1060,6 +1188,7 @@ pub fn load_held(
     eid: &ElectionId,
     digests: &[Digest],
     max_bytes: usize,
+    nu: u8,
 ) -> Result<Vec<Held>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig, csp_sig FROM quarantine
@@ -1086,6 +1215,14 @@ pub fn load_held(
         let Some((v, n, envelope)) = row else {
             continue;
         };
+        // A package with damaged ciphertexts is not offered; the rest of the window is.
+        let cts = match package_cts(conn, eid, d, nu) {
+            Err(HubStoreError::Corrupt(why)) => {
+                tracing::error!(package = ?d, why, "held package ciphertexts damaged, not offered");
+                continue;
+            }
+            r => r?,
+        };
         let size = envelope_bytes(&envelope);
         if !out.is_empty() && bytes.saturating_add(size) > max_bytes {
             break;
@@ -1096,6 +1233,7 @@ pub fn load_held(
             voter_id: d32(v)?,
             nonce: d32(n)?,
             envelope,
+            cts,
         });
     }
     Ok(out)
@@ -1710,18 +1848,19 @@ pub fn fail(
     eid: &ElectionId,
     reason: FailReason,
 ) -> Result<ElectionState, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
-    if state.is_terminal() {
-        return Ok(state);
-    }
-    let failed = ElectionState::Failed(reason);
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), failed.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(failed)
+    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
+    erasing(conn, |tx| {
+        let state = state_of(tx, eid)?;
+        if state.is_terminal() {
+            return Ok(state);
+        }
+        let failed = ElectionState::Failed(reason);
+        tx.execute(
+            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+            params![eid.as_slice(), failed.as_db_str()],
+        )?;
+        Ok(failed)
+    })
 }
 
 /// `(committed batch count, current log head)`; the head is genesis for an empty log.
@@ -2070,8 +2209,9 @@ pub fn commit_batch(
             .envelopes
             .iter()
             .zip(&b.digests)
-            .zip(b.voter_ids.iter().zip(&b.nonces));
-        for (pos, ((env, d), (vid, nonce))) in rows.enumerate() {
+            .zip(b.voter_ids.iter().zip(&b.nonces))
+            .zip(&b.cts);
+        for (pos, (((env, d), (vid, nonce)), cts)) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
             let cast_at = cast_at_of(&env.package);
             let latest = logged_casts.entry(*vid).or_insert(cast_at);
@@ -2114,6 +2254,7 @@ pub fn commit_batch(
             if let Some(p) = &env.validity_proof {
                 proof.execute(params![eid, n, pos, p])?;
             }
+            insert_cts(&tx, eid, d, cts)?;
         }
         let counted = tx.execute(
             "UPDATE elections SET voter_count = voter_count + ?2
@@ -2187,7 +2328,7 @@ pub fn counted_sums(
             bytes.push(b.to_vec());
             Ok(())
         })?;
-        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(params, b));
+        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_logged(params, b));
         for pkg in parsed {
             let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
             sums.sub(&pkg)
@@ -2270,6 +2411,70 @@ pub fn batch(
             .validity_proof = Some(proof);
     }
     Ok(Some((entry, envelopes)))
+}
+
+/// What a catch-up fetch of one member's own ciphertexts finds (SPEC.md "Custody").
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnCts {
+    /// No such election or logged batch.
+    NotFound,
+    /// The election is terminal: its ciphertexts are gone or about to be.
+    Terminal(ElectionState),
+    /// The batch is logged under another `D_b`.
+    OtherBatch,
+    /// The hub does not hold a ciphertext of the batch (lost, or a restored backup).
+    Missing,
+    /// `(pkgDigest, ct_i)` of each package, in position order.
+    Found(Vec<(Digest, Vec<u8>)>),
+}
+
+/// Committee index `index`'s own ciphertexts of logged batch `n`, read in one transaction with
+/// the election's state, so nothing is served once it is terminal.
+pub fn own_cts_of_batch(
+    conn: &Connection,
+    params: &ElectionParams,
+    n: u32,
+    d_b: &Digest,
+    index: u8,
+) -> Result<OwnCts, HubStoreError> {
+    let eid = &params.election_id;
+    let tx = conn.unchecked_transaction()?;
+    match election_state(&tx, eid)? {
+        None => return Ok(OwnCts::NotFound),
+        Some(s) if s.is_terminal() => return Ok(OwnCts::Terminal(s)),
+        Some(_) => {}
+    }
+    let logged: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT d_b FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
+            params![eid.as_slice(), n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match logged {
+        None => return Ok(OwnCts::NotFound),
+        Some(d) if d.as_slice() != d_b.as_slice() => return Ok(OwnCts::OtherBatch),
+        Some(_) => {}
+    }
+    let mut stmt = tx.prepare(
+        "SELECT p.pkg_digest, c.ct FROM log_packages p
+         LEFT JOIN cts c ON c.election_id = p.election_id AND c.pkg_digest = p.pkg_digest
+             AND c.idx = ?3
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n, index], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, ct) = row?;
+        // No partial answer: a package whose ciphertext is not held fails the whole fetch.
+        let Some(ct) = ct else {
+            return Ok(OwnCts::Missing);
+        };
+        out.push((d32(d)?, ct));
+    }
+    Ok(OwnCts::Found(out))
 }
 
 /// One log entry with its envelopes in position order, without ballot proofs. A package without
@@ -2493,21 +2698,22 @@ pub fn finish(
     eid: &ElectionId,
     result: &ElectionResult,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
-    if state != ElectionState::Tallying {
-        return Err(HubStoreError::InvalidState(state));
-    }
-    tx.execute(
-        "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
-        params![eid.as_slice(), encode(result)?],
-    )?;
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), ElectionState::Finished.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(())
+    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
+    erasing(conn, |tx| {
+        let state = state_of(tx, eid)?;
+        if state != ElectionState::Tallying {
+            return Err(HubStoreError::InvalidState(state));
+        }
+        tx.execute(
+            "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
+            params![eid.as_slice(), encode(result)?],
+        )?;
+        tx.execute(
+            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+            params![eid.as_slice(), ElectionState::Finished.as_db_str()],
+        )?;
+        Ok(())
+    })
 }
 
 pub fn stored_result(

@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -43,9 +43,13 @@ pub const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest complaint blob: the claim (tag and 32-byte seed) and a proof of at most the complaint
-/// crate's `MAX_COMPLAINT_PROOF_BYTES` (4 MiB, pinned by a test there). Far below one chunk.
-pub const MAX_COMPLAINT_PROOF_BYTES: usize = (4 << 20) + 33;
+/// Largest proof inside a complaint blob: the complaint crate's `MAX_COMPLAINT_PROOF_BYTES`
+/// (4 MiB, pinned by a test there).
+pub const MAX_COMPLAINT_INNER_PROOF_BYTES: usize = 4 << 20;
+/// Largest complaint blob: its tag, the 1,088-byte ciphertext, the 32-byte seed and a proof of
+/// at most `MAX_COMPLAINT_INNER_PROOF_BYTES`; 4,195,425 bytes. Far below one chunk.
+pub const MAX_COMPLAINT_PROOF_BYTES: usize =
+    1 + wardens_crypto::CT_LEN + 32 + MAX_COMPLAINT_INNER_PROOF_BYTES;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
@@ -407,6 +411,10 @@ pub enum HubToWarden {
         d_b: Digest,
         /// As admitted, voter key and signature included, so a warden checks each one itself.
         envelopes: Vec<BallotEnvelope>,
+        /// The recipient's own `ct_i` of each envelope, in position order: each hashes to the
+        /// `cd_i` of the recipient's slot (SPEC.md "Custody"). Last, so the fields before it are
+        /// encoded once for the whole committee.
+        cts: Vec<Vec<u8>>,
     },
     BatchCommitted {
         election_id: ElectionId,
@@ -451,6 +459,16 @@ pub enum HubToWarden {
         election_id: ElectionId,
         digests: Vec<Digest>,
     },
+    /// Answer to `FetchCiphertexts`: the requester's own `ct_i` of each package of the logged
+    /// batch, with its `pkgDigest`, in position order. `index` is the requester's, taken from
+    /// its session identity (SPEC.md "Custody").
+    Ciphertexts {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+        index: u8,
+        cts: Vec<(Digest, Vec<u8>)>,
+    },
 }
 
 /// Warden -> hub.
@@ -492,6 +510,13 @@ pub enum WardenToHub {
     Progress(ReadyProgress),
     /// Verified elections, instead of `CustodyAck`: packages of the offer that do not open.
     CustodyNack(CustodyNack),
+    /// Catch-up: this warden's own ciphertexts of logged batch `batch_no`, which it checked
+    /// against `d_b`; answered by `Ciphertexts` on the authenticated session only.
+    FetchCiphertexts {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+    },
 }
 
 // ---------------------------------------------------------------- HTTP

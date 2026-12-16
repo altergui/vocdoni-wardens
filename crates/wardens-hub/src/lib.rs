@@ -131,6 +131,8 @@ pub struct AppInner {
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
     /// Complaints being checked, so the same one is not checked twice at once.
     pub complaints_in_flight: sessions::ComplaintsInFlight,
+    /// Catch-up fetches of own ciphertexts being answered, one per session and election.
+    pub fetches_in_flight: sessions::FetchesInFlight,
     /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
     pub body_budget: Arc<tokio::sync::Semaphore>,
     /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
@@ -149,6 +151,9 @@ pub struct AppInner {
     /// Commitment sums built by every worker of this hub instance.
     #[cfg(feature = "test-hooks")]
     pub(crate) sums_built: std::sync::atomic::AtomicU64,
+    /// Tampered catch-up ciphertext answers served (`tamper_catch_up_cts`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) tampered_served: std::sync::atomic::AtomicU64,
 }
 
 /// Shared state of the axum router, sessions and workers.
@@ -252,6 +257,18 @@ impl AppState {
     }
 }
 
+/// Creates the data dir (and any missing parent) with mode 0700, and sets an existing one to
+/// 0700, before the database opens: it holds private delivery ciphertexts (SPEC.md "Secrets and
+/// backups").
+pub fn create_data_dir(data_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)?;
+    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Binds `config.listen` (port 0 allowed), opens the DB, resumes every non-terminal
 /// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
@@ -269,7 +286,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         )));
     }
     let organizers = organizers(&config)?;
-    std::fs::create_dir_all(&config.data_dir)?;
+    create_data_dir(&config.data_dir).map_err(|e| {
+        HubError::Config(format!(
+            "data dir {} cannot be made private (mode 0700): {e}",
+            config.data_dir.display()
+        ))
+    })?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
     let path = config.db_path();
@@ -316,6 +338,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),
+        fetches_in_flight: Default::default(),
         organizers,
         config,
         registry,
@@ -330,6 +353,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         crashed: watch::channel(false).0,
         #[cfg(feature = "test-hooks")]
         sums_built: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "test-hooks")]
+        tampered_served: std::sync::atomic::AtomicU64::new(0),
     }));
     // Register every recovered worker before the server accepts a session: a warden that
     // connects is then announced to its elections (`notify_connected`), so a `KeyCeremony`
@@ -450,6 +475,12 @@ impl HubHandle {
     #[cfg(feature = "test-hooks")]
     pub fn sums_built(&self) -> u64 {
         self.app.sums_built.load(Ordering::SeqCst)
+    }
+
+    /// How many tampered catch-up ciphertext answers this hub served.
+    #[cfg(feature = "test-hooks")]
+    pub fn tampered_served(&self) -> u64 {
+        self.app.tampered_served.load(Ordering::SeqCst)
     }
 }
 

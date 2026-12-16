@@ -13,14 +13,15 @@ use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_node::{Node, NodeTimeouts};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
+    BallotEnvelope, Package, PackageLayout, build_package, check_full_share, full_pkg_digest,
+    parse_full_package, public_form,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
@@ -98,6 +99,9 @@ pub struct Election {
     pub matrix: Arc<Matrix>,
     /// CSP mode: the key that signs each envelope's credential (empty census).
     pub csp: Option<UserSigningKey>,
+    /// `ct_1..ct_ν` of every package made into an envelope, by its `pkgDigest`: what the hub
+    /// keeps to offer each warden its own.
+    pub cts: Arc<std::sync::Mutex<std::collections::HashMap<Digest, Vec<Vec<u8>>>>>,
 }
 
 pub fn election(
@@ -260,6 +264,7 @@ fn election_weighted(
         seeds,
         matrix,
         csp,
+        cts: Arc::default(),
     }
 }
 
@@ -275,12 +280,19 @@ impl Election {
         }
     }
 
+    /// The node's (warden 0's) committee index.
+    pub fn my_index(&self) -> u8 {
+        let at = self.members.iter().position(|&m| m == 0).unwrap();
+        u8::try_from(at + 1).unwrap()
+    }
+
     pub fn voter_id(&self, v: usize) -> VoterId {
         voter_id(self.voters[v].public_key().as_bytes())
     }
 
-    /// `pkg` as its voter's hub would forward it: signed by the voter its header names (no
-    /// key or signature if none does), with the test proof in a verified election.
+    /// Full-form `pkg` as its voter's hub would forward it: signed by the voter its header names
+    /// (no key or signature if none does), with the test proof in a verified election, in the
+    /// public form (bytes that do not parse are kept as they are).
     pub fn envelope(&self, pkg: &[u8]) -> BallotEnvelope {
         let named = pkg.get(33..65);
         let mut env = match self
@@ -288,7 +300,10 @@ impl Election {
             .iter()
             .find(|v| named == Some(voter_id(v.public_key().as_bytes()).as_slice()))
         {
-            Some(v) => BallotEnvelope::sign(pkg.to_vec(), v, &mut rng(pkg.len() as u64)).unwrap(),
+            Some(v) => {
+                BallotEnvelope::sign(&self.params, pkg.to_vec(), v, &mut rng(pkg.len() as u64))
+                    .unwrap()
+            }
             None => BallotEnvelope {
                 version: wardens_protocol::package::ENVELOPE_VERSION,
                 package: pkg.to_vec(),
@@ -308,7 +323,30 @@ impl Election {
             let sig = csp.sign(tags::sig::CSP_CREDENTIAL, &tuple, &mut rng(weight));
             env.csp_sig = Some(sig.unwrap());
         }
+        self.to_public(env)
+    }
+
+    /// `env` with its full-form package in the public form, as the hub forwards it; its
+    /// ciphertexts are kept for [`Election::own_cts_of`]. Bytes that do not parse stay as they are.
+    pub fn to_public(&self, mut env: BallotEnvelope) -> BallotEnvelope {
+        if let Ok(full) = parse_full_package(&self.params, &env.package) {
+            let cts = full.cts.iter().map(|c| c.as_bytes().to_vec()).collect();
+            self.cts.lock().unwrap().insert(full.digest(), cts);
+            env.package = full.package.to_bytes();
+        }
         env
+    }
+
+    /// The node's own ciphertext of each envelope [`Election::envelope`] made (empty for one it
+    /// did not make).
+    pub fn own_cts_of(&self, envelopes: &[BallotEnvelope]) -> Vec<Vec<u8>> {
+        let (cts, i) = (self.cts.lock().unwrap(), usize::from(self.my_index()) - 1);
+        (envelopes.iter())
+            .map(|e| {
+                let d = wardens_protocol::package::pkg_digest(&e.package);
+                cts.get(&d).map(|c| c[i].clone()).unwrap_or_default()
+            })
+            .collect()
     }
 
     pub fn envelopes(&self, packages: &[Vec<u8>]) -> Vec<BallotEnvelope> {
@@ -361,8 +399,8 @@ impl Election {
         let dk = KemDecapsKey::from_seed(seed);
         let mut sum = OpeningSum::new(usize::from(self.params.num_fields));
         for p in packages {
-            let pkg = parse_package(&self.params, p).unwrap();
-            let o = check_share(&self.params, &self.matrix, index, &dk, &pkg).unwrap();
+            let pkg = parse_full_package(&self.params, p).unwrap();
+            let o = check_full_share(&self.params, &self.matrix, index, &dk, &pkg).unwrap();
             sum.add(&o).unwrap();
         }
         sum
@@ -372,7 +410,8 @@ impl Election {
     pub fn commitment_sums(&self, packages: &[Vec<u8>]) -> CommitmentSums {
         let mut sums = CommitmentSums::new(&self.params);
         for p in packages {
-            sums.add(&parse_package(&self.params, p).unwrap()).unwrap();
+            sums.add(&parse_full_package(&self.params, p).unwrap())
+                .unwrap();
         }
         sums
     }
@@ -381,6 +420,25 @@ impl Election {
         ExclusionReport::create(self.eid(), index, head, bad, &self.sk(index), &mut rng(99))
             .unwrap()
     }
+}
+
+/// Warden `index`'s own ciphertext of each full-form package (empty for bytes too short).
+pub fn own_cts(params: &ElectionParams, index: u8, packages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let r = PackageLayout::new(params).ct_range(index).unwrap();
+    (packages.iter())
+        .map(|p| p.get(r.clone()).map(<[u8]>::to_vec).unwrap_or_default())
+        .collect()
+}
+
+/// `pkgDigest` of a full-form package the tests built; bytes that are no package (junk offers)
+/// get the digest of their raw bytes.
+pub fn digest_in(params: &ElectionParams, pkg: &[u8]) -> Digest {
+    full_pkg_digest(params, pkg).unwrap_or_else(|_| wardens_protocol::package::pkg_digest(pkg))
+}
+
+/// [`digest_in`] of each package.
+pub fn digests_in(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Digest> {
+    packages.iter().map(|p| digest_in(params, p)).collect()
 }
 
 /// Flips one byte of `ct_index` (bad KEM ciphertext toward that warden only).
@@ -472,6 +530,7 @@ impl Harness {
             if e.csp.is_none() {
                 s.censuses.insert(e.eid(), e.census.clone());
             }
+            s.my_index = e.my_index();
             s.info = Some(ElectionInfo {
                 params: e.params.clone(),
                 organizer_sig: e.organizer_sig.clone(),
@@ -494,6 +553,11 @@ impl Harness {
             committed: vec![],
             rng: rng(1234),
         }
+    }
+
+    /// `pkgDigest` of a package built for this election.
+    pub fn digest(&self, pkg: &[u8]) -> Digest {
+        digest_in(&self.e.params, pkg)
     }
 
     pub fn db(&self) -> rusqlite::Connection {
@@ -567,13 +631,29 @@ impl Harness {
         prev: Digest,
         envelopes: Vec<BallotEnvelope>,
     ) -> HubToWarden {
-        let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
+        let digests: Vec<Digest> = (envelopes.iter())
+            .map(|e| wardens_protocol::package::pkg_digest(&e.package))
+            .collect();
         HubToWarden::CustodyOffer {
             election_id: self.e.eid(),
             batch_no: n,
             prev_head: prev,
-            d_b: batch_digest(&self.e.eid(), &package_digests(&packages)),
+            d_b: batch_digest(&self.e.eid(), &digests),
+            cts: self.e.own_cts_of(&envelopes),
             envelopes,
+        }
+    }
+
+    /// The row the node stores for full-form `pkg`: its public form and the node's own `ct_i`.
+    pub fn row(&self, pkg: &[u8]) -> wardens_node::store::PackageRow {
+        let public = public_form(&self.e.params, pkg).unwrap();
+        wardens_node::store::PackageRow {
+            digest: self.digest(pkg),
+            voter_id: pkg[33..65].try_into().unwrap(),
+            nonce: pkg[65..97].try_into().ok(),
+            cast_at: wardens_protocol::package::header_cast_at(pkg).unwrap(),
+            bytes: public,
+            own_ct: own_cts(&self.e.params, self.e.my_index(), &[pkg.to_vec()]).remove(0),
         }
     }
 
@@ -586,7 +666,7 @@ impl Harness {
     ) -> LogEntryInfo {
         let n = self.committed.len() as u32;
         let k = packages.len() as u32;
-        let d_b = batch_digest(&self.e.eid(), &package_digests(&packages));
+        let d_b = batch_digest(&self.e.eid(), &digests_in(&self.e.params, &packages));
         for &i in signers {
             acks.push(self.e.ack(i, n, &self.head, &d_b, k));
         }
@@ -609,6 +689,7 @@ impl Harness {
         self.hub.with(|s| {
             s.log.push(entry.clone());
             s.batches.push(self.e.envelopes(&packages));
+            s.full.push(packages.clone());
             s.info.as_mut().unwrap().log_head = Some(log_head);
         });
         self.head = log_head;
@@ -753,7 +834,7 @@ impl Harness {
                         batch_no: n as u32,
                         position: pos as u32,
                         voter_id: p[33..65].try_into().unwrap(),
-                        digest: wardens_protocol::package::pkg_digest(p),
+                        digest: digest_in(&self.e.params, p),
                         cast_at: wardens_protocol::package::header_cast_at(p).unwrap(),
                     },
                     p.clone(),

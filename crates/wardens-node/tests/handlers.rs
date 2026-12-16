@@ -8,7 +8,7 @@ use wardens_crypto::{KemDecapsKey, KemSeed};
 use wardens_protocol::ceremony::seed_commit;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
-use wardens_protocol::package::{parse_package, pkg_digest};
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -38,9 +38,10 @@ fn status_counts(h: &Harness) -> (i64, i64, i64) {
 /// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
 fn node_secrets_for(e: &Election, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
     let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
-    let p = parse_package(&e.params, pkg).unwrap();
+    let p = parse_full_package(&e.params, pkg).unwrap();
     let k = dk.decaps(&p.cts[0]);
-    let opening = wardens_protocol::package::check_share(&e.params, &e.matrix, 1, &dk, &p).unwrap();
+    let opening =
+        wardens_protocol::package::check_full_share(&e.params, &e.matrix, 1, &dk, &p).unwrap();
     let bytes = opening.s.iter().flat_map(|s| s.to_le_bytes()).collect();
     (bytes, *k.as_bytes())
 }
@@ -405,7 +406,7 @@ async fn tally_start_reports_bad_transport_packages() {
     let ok = h.ballot(2, &[1]);
     let t0_here = h.bad_t0_ballot(3, &[1], 1);
     let t0_elsewhere = h.bad_t0_ballot(4, &[1], 2);
-    parse_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
+    parse_full_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
     h.commit(vec![
         ok,
         bad_here.clone(),
@@ -418,7 +419,7 @@ async fn tally_start_reports_bad_transport_packages() {
     report.verify(&h.e.params, &trusted_all()).unwrap();
     assert_eq!(report.index, 1);
     assert_eq!(report.manifest_head, h.head);
-    let mut want = vec![pkg_digest(&bad_here), pkg_digest(&t0_here)];
+    let mut want = vec![h.digest(&bad_here), h.digest(&t0_here)];
     want.sort();
     assert_eq!(report.bad, want);
     // Re-sent unchanged (stored, not re-signed).
@@ -602,7 +603,7 @@ async fn sit_out_abstains_when_counted_package_bad() {
 
     h.commit(batch).await;
     let mine = h.tally_start().await;
-    assert_eq!(mine.bad, vec![pkg_digest(&bad)]);
+    assert_eq!(mine.bad, vec![h.digest(&bad)]);
     // X frozen before this warden's report arrived: only warden 2's (empty) report.
     let set = h.freeze(&[h.e.report(2, h.head, vec![])]);
     assert!(set.excluded.is_empty());
@@ -1666,13 +1667,7 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     )
     .unwrap();
     let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
-    let row = wardens_node::store::PackageRow {
-        digest: pkg_digest(&pkg),
-        voter_id: vid,
-        nonce: pkg[65..97].try_into().ok(),
-        cast_at: vks.params.start,
-        bytes: pkg,
-    };
+    let row = h.row(&pkg);
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
         .unwrap();
     let report = h.tally_start().await;
@@ -1827,7 +1822,7 @@ async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
         election_id: h.e.eid(),
         digests: vec![d],
     };
-    let r = h.node.handle_push(resolved(pkg_digest(&a))).await;
+    let r = h.node.handle_push(resolved(h.digest(&a))).await;
     assert_eq!(r, Some(WardenToHub::Ok));
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0, "resolved");
     // Fill the set with packages validated in other offers.
@@ -1838,7 +1833,7 @@ async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
     assert_eq!(err_code(r), ErrorCode::Busy);
     let stored_b = format!(
         "SELECT COUNT(*) FROM packages WHERE pkg_digest = x'{}'",
-        hex32(&pkg_digest(&b))
+        hex32(&h.digest(&b))
     );
     assert_eq!(h.count(&stored_b), 0, "nothing stored");
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), cap as i64);
@@ -1922,6 +1917,7 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
             batch_no,
             prev_head,
             envelopes,
+            cts,
             ..
         } = h.offer_envelopes(0, h.head, envs)
         else {
@@ -1933,6 +1929,7 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
             prev_head,
             d_b: [i; 32],
             envelopes,
+            cts,
         };
         assert_eq!(
             err_code(h.node.handle_push(wrong).await),
@@ -1973,15 +1970,18 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
 }
 
 /// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.
-fn oversized_envelopes(h: &mut Harness) -> Vec<wardens_protocol::package::BallotEnvelope> {
+/// The full packages and their envelopes, each with an 8 MiB proof.
+fn oversized_envelopes(
+    h: &mut Harness,
+) -> (Vec<Vec<u8>>, Vec<wardens_protocol::package::BallotEnvelope>) {
     (0..7)
         .map(|v| {
             let b = h.ballot(v, &[1]);
             let mut env = h.e.envelope(&b);
             env.validity_proof = Some(vec![7; 8 << 20]);
-            env
+            (b, env)
         })
-        .collect()
+        .unzip()
 }
 
 /// SPEC.md "Limits": a batch over `MAX_BATCH_BYTES` is refused before admission, by custody and
@@ -1992,14 +1992,13 @@ async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
     let mut h = Harness::new("batch_over_bytes", e);
     h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
-    let envs = oversized_envelopes(&mut h);
+    let (packages, envs) = oversized_envelopes(&mut h);
     let offer = h.offer_envelopes(0, h.head, envs.clone());
     let r = h.node.handle_push(offer).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 
     // The hub logged it with other wardens' acks: catch-up refuses it too.
-    let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
     let entry = h.hub_commit(packages, vec![], &[2, 3]);
     h.hub.with(|s| *s.batches.last_mut().unwrap() = envs);
     let r = h
@@ -2067,11 +2066,9 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
         election_id: b.eid(),
         batch_no: 0,
         prev_head: vks.genesis,
-        d_b: wardens_protocol::batch::batch_digest(
-            &b.eid(),
-            &wardens_protocol::batch::package_digests(&packages),
-        ),
+        d_b: wardens_protocol::batch::batch_digest(&b.eid(), &digests_in(&b.params, &packages)),
         envelopes: b.envelopes(&packages),
+        cts: own_cts(&b.params, b.my_index(), &packages),
     };
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
@@ -2150,6 +2147,7 @@ async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
         prev_head,
         d_b,
         envelopes: h.e.envelopes(&other),
+        cts: own_cts(&h.e.params, h.e.my_index(), &other),
     };
     let r = h.node.handle_push(forged).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);

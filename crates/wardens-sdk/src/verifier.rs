@@ -21,7 +21,7 @@ use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, Package, parse_full_package};
 use wardens_protocol::parallel;
 use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
@@ -654,7 +654,8 @@ pub async fn fetch_verified_election_data(
 }
 
 /// Checks the complaint that rejected a submitted package (`PackageStatus::Rejected`): `index`
-/// proved that its share of `package` does not open, against its key in the verified key set.
+/// proved that its share of `package` (the full form the voter submitted) does not open, against
+/// its key in the verified key set.
 pub fn verify_rejection(
     keys: &VerifiedKeySet,
     package: &[u8],
@@ -663,10 +664,12 @@ pub fn verify_rejection(
     verifier: &dyn ComplaintVerifier,
 ) -> Result<(), VerifyError> {
     let params = &keys.params;
-    let pkg = parse_package(params, package).map_err(|_| VerifyError::MalformedPackage {
-        batch_no: 0,
-        position: 0,
-    })?;
+    let pkg = parse_full_package(params, package)
+        .map_err(|_| VerifyError::MalformedPackage {
+            batch_no: 0,
+            position: 0,
+        })?
+        .package;
     let matrix = election_matrix(params)?;
     let ek = usize::from(index)
         .checked_sub(1)
@@ -684,7 +687,7 @@ pub fn verify_rejection(
     .map_err(|e| {
         VerifyError::Tally(TallyError::BadComplaint {
             index,
-            digest: pkg_digest(package),
+            digest: pkg.digest(),
             reason: e.to_string(),
         })
     })
@@ -725,7 +728,7 @@ async fn fetch_data(
             .next()
             .await?
             .ok_or(SdkError::InvalidInput("a logged batch was not fetched"))?;
-        cpu(|| check_batch(id, entry, &envelopes, threads))?;
+        cpu(|| check_batch(&key_set.params, entry, &envelopes, threads))?;
         batches.push(envelopes);
     }
     // A CSP election has no census: its ballots carry their credentials.

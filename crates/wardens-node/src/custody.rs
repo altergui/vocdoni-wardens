@@ -8,10 +8,11 @@ use wardens_crypto::{Digest, os_rng};
 use wardens_crypto::KemDecapsKey;
 use wardens_crypto::hash::HashStream;
 use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
-use wardens_protocol::batch::{
-    CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
+use wardens_protocol::batch::{CustodyAck, CustodyNack, batch_digest, log_head_next};
+use wardens_protocol::package::{
+    BallotEnvelope, PackageLayout, header_cast_at, kem_ct_digest, pkg_digest,
 };
-use wardens_protocol::package::{BallotEnvelope, header_cast_at, pkg_digest};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::tags;
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
@@ -39,21 +40,76 @@ fn nonce_of(bytes: &[u8]) -> Option<[u8; 32]> {
     bytes.get(65..97).and_then(|s| <[u8; 32]>::try_from(s).ok())
 }
 
-/// Package rows with `pkgDigest` recomputed from the bytes.
-pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageRow>) {
-    let digests = package_digests(&packages);
-    let rows = packages
-        .into_iter()
-        .zip(&digests)
-        .map(|(bytes, d)| PackageRow {
+/// `pkgDigest` of each package of an offer, recomputed from its bytes. The public form hashes
+/// any bytes; `check_batch_known` refuses a malformed package.
+pub(crate) fn offered_digests(envelopes: &[BallotEnvelope]) -> Vec<Digest> {
+    envelopes.iter().map(|e| pkg_digest(&e.package)).collect()
+}
+
+/// `cd_i` of warden `index`'s slot of public-form package `bytes` (offered, caught up or
+/// stored); `None` if the bytes are not a package of that length.
+pub(crate) fn cd_of(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
+    let layout = PackageLayout::new(params);
+    if bytes.len() != layout.public_len() {
+        return None;
+    }
+    bytes.get(layout.cd_range(index)?)?.try_into().ok()
+}
+
+/// `pkgDigest` of each offered or caught-up package, as [`offered_digests`].
+pub(crate) fn offered_package_digests(packages: &[Vec<u8>]) -> Vec<Digest> {
+    packages.iter().map(|p| pkg_digest(p)).collect()
+}
+
+/// The offer's own ciphertexts, checked before any other work on it (SPEC.md "Custody"): one per
+/// envelope, 1,088 bytes each, each hashing to `cd_i` of this warden's slot. A failure is the
+/// hub's: the whole offer is refused, with no ack, NACK, complaint or `bad_transport`.
+pub(crate) fn check_offered_cts(
+    core: &Core,
+    params: &ElectionParams,
+    index: u8,
+    envelopes: &[BallotEnvelope],
+    cts: &[Vec<u8>],
+) -> Result<(), NodeError> {
+    if core.ct_check_off() {
+        return Ok(());
+    }
+    let bound = cts.len() == envelopes.len()
+        && envelopes.iter().zip(cts).all(|(e, ct)| {
+            let ct = wardens_crypto::Ciphertext::from_slice(ct);
+            ct.is_ok_and(|ct| cd_of(params, &e.package, index) == Some(kem_ct_digest(&ct)))
+        });
+    if !bound {
+        return Err(refused(
+            ErrorCode::BadRequest,
+            "own ciphertexts missing or not bound to the packages (hub fault)",
+        ));
+    }
+    Ok(())
+}
+
+/// Package rows with `pkgDigest` recomputed from the public-form bytes, stored with this
+/// warden's own ciphertext `cts[k]` each; `None` if the counts differ.
+pub(crate) fn package_rows(
+    packages: Vec<Vec<u8>>,
+    cts: Vec<Vec<u8>>,
+) -> Option<(Vec<Digest>, Vec<PackageRow>)> {
+    if packages.len() != cts.len() {
+        return None;
+    }
+    let digests = offered_package_digests(&packages);
+    let mut rows = Vec::with_capacity(packages.len());
+    for ((bytes, d), own_ct) in packages.into_iter().zip(&digests).zip(cts) {
+        rows.push(PackageRow {
             digest: *d,
             voter_id: voter_id_of(&bytes),
             nonce: nonce_of(&bytes),
             cast_at: header_cast_at(&bytes).unwrap_or(0),
             bytes,
-        })
-        .collect();
-    (digests, rows)
+            own_ct,
+        });
+    }
+    Some((digests, rows))
 }
 
 /// What the last offer of an election's pending batch `(batch_no, prev_head)` passed, so a
@@ -147,10 +203,28 @@ fn nack_unopenable(
         .get_mut(&eid)
         .map(|c| c.of(n, prev_head).opened.clone())
         .unwrap_or_default();
-    #[allow(unused_mut)]
-    let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
-        opened.contains(&r.digest) || check_one(params, &matrix, index, &dk, &r.bytes)
+    let opens = wardens_protocol::parallel::map(rows, threads, |r| {
+        if opened.contains(&r.digest) {
+            return Some(true);
+        }
+        check_one(
+            params,
+            &matrix,
+            index,
+            &dk,
+            &r.bytes,
+            &r.own_ct,
+            core.ct_check_off(),
+        )
     });
+    // Checked on arrival: a ciphertext that does not bind here is still the hub's fault.
+    #[allow(unused_mut)]
+    let mut opens: Vec<bool> = opens.into_iter().collect::<Option<_>>().ok_or_else(|| {
+        refused(
+            ErrorCode::BadRequest,
+            "own ciphertext not bound to its package (hub fault)",
+        )
+    })?;
     if let Some(c) = locked(&core.checked_offers).get_mut(&eid) {
         let ok = rows.iter().zip(&opens).filter(|(_, ok)| **ok);
         c.of(n, prev_head).opened = ok.map(|(r, _)| r.digest).collect();
@@ -163,18 +237,18 @@ fn nack_unopenable(
     {
         *first = false;
     }
-    let bad: Vec<(Digest, Vec<u8>)> = rows
+    let bad: Vec<store::Quarantined> = rows
         .iter()
         .zip(&opens)
         .filter(|(_, ok)| !**ok)
-        .map(|(r, _)| (r.digest, r.bytes.clone()))
+        .map(|(r, _)| (r.digest, r.bytes.clone(), r.own_ct.clone()))
         .collect();
     if bad.is_empty() {
         return Ok(Opened::All);
     }
     core.with_db(|c| store::quarantine_packages(c, &eid, &bad))?;
     core.kick_prover(eid);
-    let digests = bad.into_iter().map(|(d, _)| d).collect();
+    let digests = bad.into_iter().map(|(d, ..)| d).collect();
     let nack = CustodyNack::create(
         eid,
         n,
@@ -231,6 +305,7 @@ fn refused(code: ErrorCode, detail: &str) -> NodeError {
 }
 
 impl<A: HubApi> Node<A> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn on_custody_offer(
         &self,
         eid: ElectionId,
@@ -238,6 +313,7 @@ impl<A: HubApi> Node<A> {
         prev_head: Digest,
         d_b: Digest,
         envelopes: Vec<BallotEnvelope>,
+        cts: Vec<Vec<u8>>,
         received: u64,
     ) -> Handled {
         let row = self
@@ -245,6 +321,15 @@ impl<A: HubApi> Node<A> {
             .db(move |c| store::election(c, &eid))
             .await?
             .ok_or_else(|| refused(ErrorCode::NotFound, "unknown election"))?;
+        // SPEC.md "Custody": the own ciphertexts first, before any other work on the offer
+        // (the size limits bound this check), hashed off the executor.
+        let (core, p, index) = (self.core.clone(), row.params.clone(), row.my_index);
+        let (envelopes, cts) = blocking(move || {
+            check_batch_size(&envelopes)?;
+            check_offered_cts(&core, &p, index, &envelopes, &cts)?;
+            Ok((envelopes, cts))
+        })
+        .await?;
         if row.halted || row.closing_seen || row.hub_state.is_terminal() || row.secrets_destroyed {
             return Err(refused(
                 ErrorCode::InvalidState,
@@ -262,15 +347,13 @@ impl<A: HubApi> Node<A> {
             ));
         }
         let late = received > row.end_time.saturating_add(CLOSE_SKEW);
-        check_batch_size(&envelopes)?;
         let k = u32::try_from(envelopes.len())
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
         let envelopes = if late {
             let (envelopes, digests) = blocking(move || {
-                let digests: Vec<Digest> =
-                    envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+                let digests = offered_digests(&envelopes);
                 Ok((envelopes, digests))
             })
             .await?;
@@ -357,9 +440,8 @@ impl<A: HubApi> Node<A> {
         let envelopes = match stored {
             Some(ack) => {
                 let (same, envelopes) = blocking(move || {
-                    let digests: Vec<Digest> =
-                        envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
-                    Ok((batch_digest(&eid, &digests) == d_b, envelopes))
+                    let same = batch_digest(&eid, &offered_digests(&envelopes)) == d_b;
+                    Ok((same, envelopes))
                 })
                 .await?;
                 if same {
@@ -390,6 +472,7 @@ impl<A: HubApi> Node<A> {
                 census.as_ref(),
                 core.validator.as_deref(),
                 &envelopes,
+                crate::OFFER_FORM,
                 &known,
             )
             .and_then(|()| cast_at_not_ahead(&envelopes, now))
@@ -397,7 +480,13 @@ impl<A: HubApi> Node<A> {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())
             })?;
-            let (digests, rows) = package_rows(envelopes.into_iter().map(|e| e.package).collect());
+            let packages = envelopes.into_iter().map(|e| e.package).collect();
+            let (digests, rows) = package_rows(packages, cts).ok_or_else(|| {
+                refused(
+                    ErrorCode::BadRequest,
+                    "own ciphertexts do not match the packages",
+                )
+            })?;
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(
                     ErrorCode::BadRequest,

@@ -12,7 +12,9 @@ use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
 use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
-use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::package::{
+    BallotEnvelope, Package, kem_ct_digest, parse_package, pkg_digest,
+};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{CommitmentSums, ExclusionReport, counted_set};
@@ -157,6 +159,7 @@ fn inflight(
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
+            cts: rows.iter().map(|_| Vec::new()).collect(),
         }),
         acks: Default::default(),
         nacked: Default::default(),
@@ -421,12 +424,12 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_14_are_refused() {
-    // Versions of earlier hub schemas: none opens, and the file is left as it was. 15 stores
-    // each freeze's commitment sums and counted-set tree.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 15);
-    let dir = tmpdir("schema_8_to_14");
-    for v in [8i64, 9, 10, 11, 12, 13, 14] {
+fn schema_8_to_15_are_refused() {
+    // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
+    // public form of each package and keeps its ciphertexts apart (`cts`).
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 16);
+    let dir = tmpdir("schema_8_to_15");
+    for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -460,6 +463,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
             voter_id: [v; 32],
             nonce: [d; 32],
             envelope: &e,
+            cts: &[vec![d; 1088], vec![d; 1088]],
         };
         hub_store::hold(c, &eid, &q, i, 1, 3, 2).unwrap()
     };
@@ -505,7 +509,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
         vec![[2; 32], [3; 32], [4; 32]]
     );
-    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9).unwrap();
+    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9, 2).unwrap();
     assert_eq!(
         loaded.len(),
         1,
@@ -891,6 +895,7 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
         voter_id: [21; 32],
         nonce: [31; 32],
         envelope: &env,
+        cts: &[],
     };
     hub_store::hold(&mut conn, &eid, &q, 1, 0, 10, 10).unwrap();
     let key = |position: u32, d: u8, v: u8, n: u8| ReplayKey {
@@ -1007,15 +1012,14 @@ fn synthetic_package(params: &ElectionParams, voter: u8, nonce: u8, seed: u64) -
     let mut rng = common::rng(seed);
     let mut fps = |n: usize| (0..n).map(|_| Fp::random(&mut rng)).collect::<Vec<_>>();
     let nu = usize::from(params.nu);
+    let ct = Ciphertext::from_slice(&[voter; CT_LEN]).unwrap();
     Package {
         election_id: params.election_id,
         voter_id: [voter; 32],
         nonce: [nonce; 32],
         weight: 1,
         cast_at: 1,
-        cts: (0..nu)
-            .map(|_| Ciphertext::from_slice(&[voter; CT_LEN]).unwrap())
-            .collect(),
+        cds: vec![kem_ct_digest(&ct); nu],
         commitments: (0..nu)
             .map(|_| Commitment {
                 t0: fps(T0_LEN),
@@ -1139,6 +1143,7 @@ fn a_voter_keeps_at_most_one_held_package() {
             voter_id: [v; 32],
             nonce: [d; 32],
             envelope: &e,
+            cts: &[],
         };
         hub_store::hold(c, &eid, &q, 1, 1, 10, 10).unwrap()
     };
@@ -1185,6 +1190,7 @@ fn a_voter_keeps_at_most_one_held_package() {
         voter_id: [1; 32],
         nonce: [4; 32],
         envelope: &e,
+        cts: &[],
     };
     assert_eq!(
         hub_store::park(&mut conn, &eid, &q, 2, 1).unwrap(),
@@ -1254,6 +1260,7 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
         voter_id: [2; 32],
         nonce: [2; 32],
         envelope: &e,
+        cts: &[],
     };
     hub_store::hold(&mut conn, &eid, &q, 1, 1, 10, 10).unwrap();
     let (v1, v2, v3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
@@ -1354,4 +1361,308 @@ fn counted_proofs_come_from_the_stored_tree() {
     ] {
         assert!(conn.execute(sql, []).is_err(), "{sql}");
     }
+}
+
+/// The ciphertexts the hub holds of election `eid`.
+fn cts_of(conn: &rusqlite::Connection, eid: &[u8; 32]) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM cts WHERE election_id = ?1",
+        [eid.as_slice()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Holds package `d` of voter `v`, cast at `at`, with ciphertexts `[d; 1088]` for two wardens.
+fn hold_with_cts(conn: &mut rusqlite::Connection, eid: &[u8; 32], d: u8, v: u8, at: u64) {
+    let e = envelope_cast_at(d, v, at);
+    let cts = vec![vec![d; 1088], vec![d.wrapping_add(1); 1088]];
+    let q = hub_store::QuarantineIn {
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [d; 32],
+        envelope: &e,
+        cts: &cts,
+    };
+    hub_store::hold(conn, eid, &q, 1, 1, 10, 10).unwrap();
+}
+
+/// SPEC.md "Custody": a held package's ciphertexts go when it is rejected or dropped and stay when
+/// it is re-admitted; an election's go in the transaction that records its terminal state,
+/// `Failed` or `Finished`, overwritten in the file and journal; and none is written afterwards.
+#[test]
+fn ciphertexts_go_with_the_terminal_state_and_never_come_back() {
+    use wardens_protocol::state::FailReason;
+    use wardens_protocol::tally::{Consistency, ElectionResult};
+    let dir = tmpdir("cts_lifecycle");
+    let path = dir.join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    let (failed, finished) = ([20u8; 32], [21u8; 32]);
+    ready_election(&conn, failed, [4; 32]);
+    ready_election(&conn, finished, [4; 32]);
+    // Rejected and dropped: gone; held: kept.
+    hold_with_cts(&mut conn, &failed, 1, 1, 200);
+    hold_with_cts(&mut conn, &failed, 2, 2, 200);
+    hold_with_cts(&mut conn, &failed, 3, 3, 200);
+    assert_eq!(cts_of(&conn, &failed), 6);
+    assert!(hub_store::reject_held(&conn, &failed, &[1; 32], 1).unwrap());
+    hold_with_cts(&mut conn, &failed, 4, 2, 300);
+    assert_eq!(cts_of(&conn, &failed), 4, "1 rejected, 2 dropped by 4");
+    // Re-admitted and logged: kept.
+    let inf = inflight(0, [4; 32], &[([3; 32], [3; 32], [3; 32])]);
+    hub_store::commit_batch(
+        &mut conn,
+        &failed,
+        &inf,
+        &cert(&inf, failed),
+        &[5; 32],
+        1,
+        99,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(cts_of(&conn, &failed), 4);
+    let bytes = |p: &std::path::Path| -> Vec<u8> {
+        ["", "-wal"]
+            .iter()
+            .filter_map(|s| std::fs::read(format!("{}{s}", p.display())).ok())
+            .flatten()
+            .collect()
+    };
+    assert!(bytes(&path).windows(1088).any(|w| w == [3; 1088]));
+    hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
+    assert_eq!(cts_of(&conn, &failed), 0);
+    for d in [3u8, 4, 5] {
+        assert!(!bytes(&path).windows(1088).any(|w| w == [d; 1088]), "{d}");
+    }
+    // Finished, from Tallying.
+    hold_with_cts(&mut conn, &finished, 7, 7, 200);
+    conn.execute(
+        "UPDATE elections SET state = 'tallying' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    assert_eq!(cts_of(&conn, &finished), 2);
+    let result = ElectionResult {
+        election_id: finished,
+        tally: vec![],
+        consistency: Consistency::NoCrossCheck,
+    };
+    hub_store::finish(&mut conn, &finished, &result).unwrap();
+    assert_eq!(cts_of(&conn, &finished), 0);
+    // The lifecycle gate: a delayed hold or commit of a terminal election writes nothing.
+    let e = envelope_cast_at(9, 9, 200);
+    let cts = vec![vec![9; 1088]];
+    let q = hub_store::QuarantineIn {
+        digest: [9; 32],
+        voter_id: [9; 32],
+        nonce: [9; 32],
+        envelope: &e,
+        cts: &cts,
+    };
+    assert!(hub_store::hold(&mut conn, &failed, &q, 1, 1, 10, 10).is_err());
+    assert!(
+        conn.execute(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, 1, ?3)",
+            params![finished.as_slice(), [9u8; 32].as_slice(), vec![9u8; 1088]],
+        )
+        .is_err()
+    );
+    assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
+}
+
+/// Kill test of the lifecycle gate above: the late raw insert into a finished election is
+/// refused, and written once the trigger `cts_live_only` is gone, so the refusal is the gate's.
+#[test]
+fn without_the_gate_a_late_ciphertext_is_written() {
+    let dir = tmpdir("cts_gate_kill");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let finished = [24u8; 32];
+    ready_election(&conn, finished, [4; 32]);
+    conn.execute(
+        "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    let insert = || {
+        conn.execute(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, 1, ?3)",
+            params![finished.as_slice(), [9u8; 32].as_slice(), vec![9u8; 1088]],
+        )
+    };
+    assert!(insert().is_err());
+    conn.execute_batch("DROP TRIGGER cts_live_only").unwrap();
+    insert().unwrap();
+    assert_eq!(cts_of(&conn, &finished), 1);
+}
+
+/// Kill test of the rejection above: a rejected package's two ciphertexts go, and stay once the
+/// trigger `cts_gone_when_not_held` is gone, so the deletion is the trigger's.
+#[test]
+fn without_the_trigger_a_rejected_package_keeps_its_ciphertexts() {
+    let dir = tmpdir("cts_not_held_kill");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [25u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    hold_with_cts(&mut conn, &eid, 1, 1, 200);
+    hold_with_cts(&mut conn, &eid, 2, 2, 200);
+    assert!(hub_store::reject_held(&conn, &eid, &[1; 32], 1).unwrap());
+    assert_eq!(cts_of(&conn, &eid), 2);
+    conn.execute_batch("DROP TRIGGER cts_gone_when_not_held")
+        .unwrap();
+    assert!(hub_store::reject_held(&conn, &eid, &[2; 32], 1).unwrap());
+    assert_eq!(
+        cts_of(&conn, &eid),
+        2,
+        "the rejected package's two rows stay"
+    );
+}
+
+/// A store left with ciphertexts of a terminal election (a run stopped before its deletion) loses
+/// them when it is opened again, before anything is served; opening again is harmless.
+#[test]
+fn opening_sweeps_the_ciphertexts_of_terminal_elections() {
+    let dir = tmpdir("cts_sweep");
+    let path = dir.join("hub.db");
+    let (live, gone) = ([22u8; 32], [23u8; 32]);
+    {
+        let mut conn = hub_store::open(&path).unwrap();
+        ready_election(&conn, live, [4; 32]);
+        ready_election(&conn, gone, [4; 32]);
+        hold_with_cts(&mut conn, &live, 1, 1, 200);
+        hold_with_cts(&mut conn, &gone, 2, 2, 200);
+        conn.execute_batch("DROP TRIGGER cts_gone_when_terminal")
+            .unwrap();
+        conn.execute(
+            "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+            [gone.as_slice()],
+        )
+        .unwrap();
+        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 2));
+    }
+    for _ in 0..2 {
+        let conn = hub_store::open(&path).unwrap();
+        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 0));
+    }
+}
+
+/// Refuses, on `conn`, the WAL checkpoint and the `secure_delete` restore that follow a
+/// ciphertext deletion: an injected housekeeping failure after the commit.
+fn deny_housekeeping(conn: &mut rusqlite::Connection) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            ..
+        } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name: "secure_delete",
+            pragma_value: Some(v),
+        } if v.eq_ignore_ascii_case("off") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+}
+
+fn state_in(path: &std::path::Path, eid: &[u8; 32]) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT state FROM elections WHERE election_id = ?1",
+        [eid.as_slice()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// SPEC.md "Secrets and backups": a reader that keeps the WAL from truncating, or a failed
+/// checkpoint or `secure_delete` restore, leaves the committed terminal state and its deletion
+/// as they are, and the transition is reported done.
+#[test]
+fn a_terminal_state_stands_whatever_the_wal_checkpoint_gives() {
+    use wardens_protocol::state::FailReason;
+    use wardens_protocol::tally::{Consistency, ElectionResult};
+    let dir = tmpdir("cts_checkpoint");
+    let path = dir.join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    conn.busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let (failed, finished) = ([26u8; 32], [27u8; 32]);
+    ready_election(&conn, failed, [4; 32]);
+    ready_election(&conn, finished, [4; 32]);
+    hold_with_cts(&mut conn, &failed, 1, 1, 200);
+    hold_with_cts(&mut conn, &finished, 2, 2, 200);
+    // A pooled read in progress: its snapshot keeps the WAL from truncating.
+    let reader = hub_store::open_reader(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let held: i64 = reader
+        .query_row("SELECT COUNT(*) FROM cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 4);
+    let state = hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
+    assert_eq!(state, ElectionState::Failed(FailReason::TallyTimeout));
+    let wal = std::fs::metadata(format!("{}-wal", path.display())).unwrap();
+    assert!(wal.len() > 0, "the reader kept the WAL");
+    let secure: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(secure, 0);
+    drop(reader);
+    assert_eq!(cts_of(&conn, &failed), 0);
+    // A checkpoint error and a failed restore after the commit.
+    conn.execute(
+        "UPDATE elections SET state = 'tallying' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    deny_housekeeping(&mut conn);
+    let result = ElectionResult {
+        election_id: finished,
+        tally: vec![],
+        consistency: Consistency::NoCrossCheck,
+    };
+    hub_store::finish(&mut conn, &finished, &result).unwrap();
+    drop(conn);
+    assert_eq!(state_in(&path, &failed), "failed_tally_timeout");
+    assert_eq!(state_in(&path, &finished), "finished");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
+}
+
+/// A package's ciphertexts come back as exactly `1..=nu` in index order; a gap, which would shift
+/// a ciphertext to another warden, is an error and the package is not offered.
+#[test]
+fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
+    let dir = tmpdir("cts_gap");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [30u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    hold_with_cts(&mut conn, &eid, 1, 1, 200);
+    hold_with_cts(&mut conn, &eid, 2, 2, 200);
+    let want = vec![vec![1; 1088], vec![2; 1088]];
+    assert_eq!(
+        hub_store::package_cts(&conn, &eid, &[1; 32], 2).unwrap(),
+        want
+    );
+    let both = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].cts, want);
+    // Wrong expected count, a missing first row and a missing last row all fail.
+    assert!(hub_store::package_cts(&conn, &eid, &[1; 32], 3).is_err());
+    conn.execute(
+        "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 1",
+        [[1u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert!(matches!(
+        hub_store::package_cts(&conn, &eid, &[1; 32], 2),
+        Err(HubStoreError::Corrupt(_))
+    ));
+    conn.execute(
+        "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
+        [[2u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert!(hub_store::package_cts(&conn, &eid, &[2; 32], 2).is_err());
+    let none = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert!(none.is_empty(), "damaged packages are not offered");
 }

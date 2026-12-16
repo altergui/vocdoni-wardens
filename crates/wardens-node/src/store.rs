@@ -1,6 +1,7 @@
-//! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
-//! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off. Package
-//! blobs are public, and no per-package secret (`K_i`, `seed_i`, `r_i`, a share) is ever stored:
+//! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secret key is
+//! stored here (D8): the election seed is a file (`secrets.rs`). Package blobs are the public
+//! form; this warden's own ciphertexts `ct_i` are private and kept apart (`own_cts`,
+//! `quarantine_cts`). No per-package secret (`K_i`, `seed_i`, `r_i`, a share) is ever stored:
 //! the tally decapsulates the counted packages again (R3).
 use std::collections::BTreeSet;
 
@@ -80,6 +81,18 @@ CREATE TABLE IF NOT EXISTS package_blobs (
         REFERENCES packages(election_id, batch_no, position) ON DELETE CASCADE
 ) STRICT;
 
+-- This warden's own ciphertext ct_i of each stored package, written with its package row and
+-- never another warden's (SPEC.md "Custody"); it hashes to cd_i of the public form.
+CREATE TABLE IF NOT EXISTS own_cts (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no, position)
+        REFERENCES packages(election_id, batch_no, position) ON DELETE CASCADE
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS acks (
     election_id BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
@@ -146,6 +159,15 @@ CREATE TABLE IF NOT EXISTS quarantine (
     bytes       BLOB NOT NULL,
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
+-- This warden's own ciphertext of each quarantined package, written with it.
+CREATE TABLE IF NOT EXISTS quarantine_cts (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, pkg_digest),
+    FOREIGN KEY (election_id, pkg_digest)
+        REFERENCES quarantine(election_id, pkg_digest) ON DELETE CASCADE
+) STRICT;
 -- Packages that passed this warden's custody checks in an offer before end + CLOSE_SKEW and are
 -- not committed yet: after that deadline only offers of these are acked (SPEC.md "Custody").
 CREATE TABLE IF NOT EXISTS validated (
@@ -202,18 +224,23 @@ pub enum StoreError {
     NotNext(u32),
     #[error("{cap} packages await a late re-admission already; no room to record this offer's")]
     ValidatedFull { cap: u64 },
+    /// The election's seed is destroyed and its own ciphertexts deleted: none is written again.
+    #[error("election {0:?} is destroyed: no ciphertext of it is stored")]
+    Destroyed(ElectionId),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 13;
+pub const NODE_SCHEMA_VERSION: i64 = 14;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
+/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration). The own
+/// ciphertexts of elections already destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // Every table holds public data (D8), so zeroing freed pages would only add writes.
+    // Zeroing freed pages costs writes; the deletion of an election's own ciphertexts turns it
+    // on for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -233,7 +260,63 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
         }
     }
     tx.commit()?;
+    erasing(&mut conn, |tx| {
+        for table in ["own_cts", "quarantine_cts"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE election_id IN
+                     (SELECT election_id FROM elections WHERE secrets_destroyed = 1)"
+                ),
+                [],
+            )?;
+        }
+        Ok(())
+    })?;
     Ok(conn)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL: what
+/// `f` frees is zeroed. Best effort: unallocated page space, remapped flash blocks, snapshots
+/// and backups keep what they hold (SPEC.md "Secrets and backups").
+fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)
+        .and_then(|tx| {
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        });
+    // The committed outcome stands whatever the housekeeping gives. Column 0 is 1 when an open
+    // reader kept the WAL from truncating: it then holds the deleted bytes until a later checkpoint.
+    if out.is_ok() {
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(0) => {}
+            Ok(_) => {
+                tracing::warn!("WAL not truncated after a ciphertext deletion: a reader holds it")
+            }
+            Err(e) => tracing::warn!(error = %e, "WAL not truncated after a ciphertext deletion"),
+        }
+    }
+    if let Err(e) = conn.pragma_update(None, "secure_delete", "OFF") {
+        tracing::warn!(error = %e, "secure_delete left on after a ciphertext deletion");
+    }
+    out
+}
+
+/// Refuses, in the caller's transaction, to write a ciphertext of a destroyed election: a delayed
+/// write never brings back what the destruction deleted (SPEC.md "Custody").
+fn refuse_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    if secrets_destroyed(conn, eid)? {
+        return Err(StoreError::Destroyed(*eid));
+    }
+    Ok(())
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).
@@ -544,7 +627,7 @@ impl Status {
     }
 }
 
-/// One package as stored with its batch (public bytes only).
+/// One package as stored with its batch: the public form and this warden's own ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageRow {
     pub digest: Digest,
@@ -554,6 +637,8 @@ pub struct PackageRow {
     /// The header's `cast_at`; 0 for bytes too short to hold the header.
     pub cast_at: u64,
     pub bytes: Vec<u8>,
+    /// This warden's `ct_i`, checked against the public form's `cd_i` before it is stored.
+    pub own_ct: Vec<u8>,
 }
 
 /// A row of `elections`, decoded.
@@ -830,16 +915,22 @@ pub fn earliest_live_end(conn: &Connection) -> Result<Option<u64>, StoreError> {
         .transpose()
 }
 
-pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
-    conn.execute(
-        "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
-        params![eid.as_slice()],
-    )?;
-    conn.execute(
-        "DELETE FROM validated WHERE election_id = ?1",
-        params![eid.as_slice()],
-    )?;
-    Ok(())
+/// Records the seed destruction and, in the same transaction, deletes this warden's own
+/// ciphertexts of the election (SPEC.md "Custody").
+pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    erasing(conn, |tx| {
+        tx.execute(
+            "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
+            params![eid.as_slice()],
+        )?;
+        for table in ["validated", "own_cts", "quarantine_cts"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE election_id = ?1"),
+                params![eid.as_slice()],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
@@ -1073,6 +1164,9 @@ fn insert_batch(
     let mut blob = tx.prepare_cached(
         "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
     )?;
+    let mut ct = tx.prepare_cached(
+        "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, ?2, ?3, ?4)",
+    )?;
     for (pos, p) in packages.iter().enumerate() {
         let pos = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
         meta.execute(params![
@@ -1085,6 +1179,7 @@ fn insert_batch(
             i64::try_from(p.cast_at).unwrap_or(i64::MAX)
         ])?;
         blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
+        ct.execute(params![eid.as_slice(), n, pos, p.own_ct])?;
     }
     Ok(())
 }
@@ -1264,6 +1359,7 @@ pub fn store_pending(
     cap: u32,
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
     if committed_d_b(&tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
@@ -1343,6 +1439,7 @@ pub fn store_committed(
 ) -> Result<(), StoreError> {
     let n = entry.batch_no;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
     if let Some(d) = committed_d_b(&tx, eid, n)? {
         if d.as_slice() == entry.d_b.as_slice() {
             return Ok(());
@@ -1384,13 +1481,14 @@ pub fn store_committed(
     Ok(())
 }
 
-/// A stored package that has no status yet.
+/// A stored package that has no status yet, with this warden's own ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unopened {
     pub batch_no: u32,
     pub position: u32,
     pub digest: Digest,
     pub bytes: Vec<u8>,
+    pub ct: Vec<u8>,
 }
 
 /// Persists opening results `(batch_no, position, pkg_digest, status)` in one transaction. The
@@ -1420,8 +1518,9 @@ pub fn set_statuses(
     Ok(())
 }
 
-/// Up to `limit` packages not opened yet, in log order; `batch = None` covers every stored
-/// batch (pending and committed).
+/// Up to `limit` packages not opened yet and holding their own ciphertext, in log order;
+/// `batch = None` covers every stored batch (pending and committed). A package without its
+/// ciphertext is left unopened, never `bad_transport` (SPEC.md "Custody").
 pub fn unopened(
     conn: &Connection,
     eid: &ElectionId,
@@ -1429,27 +1528,156 @@ pub fn unopened(
     limit: u32,
 ) -> Result<Vec<Unopened>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.batch_no, p.position, p.pkg_digest, b.bytes
+        "SELECT p.batch_no, p.position, p.pkg_digest, b.bytes, c.ct
          FROM packages p
          JOIN package_blobs b
            ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+         JOIN own_cts c
+           ON c.election_id = p.election_id AND c.batch_no = p.batch_no AND c.position = p.position
          WHERE p.election_id = ?1 AND p.status IS NULL AND (?2 IS NULL OR p.batch_no = ?2)
          ORDER BY p.batch_no, p.position LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), batch, limit], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?))
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get(3)?,
+            r.get(4)?,
+        ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (batch_no, position, digest, bytes) = row?;
+        let (batch_no, position, digest, bytes, ct) = row?;
         out.push(Unopened {
             batch_no,
             position,
             digest: to32(digest, "pkg_digest")?,
             bytes,
+            ct,
         });
     }
     Ok(out)
+}
+
+/// This warden's own ciphertext of a stored package, if it holds it.
+pub fn own_ct(
+    conn: &Connection,
+    eid: &ElectionId,
+    batch_no: u32,
+    position: u32,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT ct FROM own_cts WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        )?
+        .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
+        .optional()?)
+}
+
+/// Drops a stored own ciphertext that no longer hashes to its `cd_i`, so a repair fetches it
+/// again; the package stays unopened.
+pub fn drop_own_ct(
+    conn: &Connection,
+    eid: &ElectionId,
+    batch_no: u32,
+    position: u32,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM own_cts WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        params![eid.as_slice(), batch_no, position],
+    )?;
+    Ok(())
+}
+
+/// Committed batches `(batch_no, D_b)` with a package that lacks this warden's own ciphertext.
+pub fn batches_missing_own_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(u32, Digest)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT b.batch_no, b.d_b FROM batches b
+         JOIN packages p ON p.election_id = b.election_id AND p.batch_no = b.batch_no
+         WHERE b.election_id = ?1 AND b.committed = 1
+           AND NOT EXISTS (SELECT 1 FROM own_cts c WHERE c.election_id = p.election_id
+                           AND c.batch_no = p.batch_no AND c.position = p.position)
+         ORDER BY b.batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (n, d) = row?;
+        out.push((n, to32(d, "d_b")?));
+    }
+    Ok(out)
+}
+
+/// `(position, pkgDigest, public bytes)` of every package of stored batch `n`, in order.
+pub fn batch_packages(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Vec<(u32, Digest, Vec<u8>)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.position, p.pkg_digest, b.bytes FROM packages p
+         JOIN package_blobs b
+           ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (pos, d, bytes) = row?;
+        out.push((pos, to32(d, "pkg_digest")?, bytes));
+    }
+    Ok(out)
+}
+
+/// Puts back the own ciphertexts of batch `n` a repair fetched and checked, `(position, ct)`;
+/// one already there is kept.
+pub fn repair_own_cts(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    n: u32,
+    cts: &[(u32, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO own_cts (election_id, batch_no, position, ct)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM packages
+                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3)",
+        )?;
+        for (pos, ct) in cts {
+            stmt.execute(params![eid.as_slice(), n, pos, ct])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// How many of `packages` (stored, by position) lack this warden's own ciphertext: a past `ok`
+/// status is no evidence that the row is still there (SPEC.md "Custody").
+pub fn missing_own_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+    packages: &[LoggedPackage],
+) -> Result<usize, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM own_cts WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+    )?;
+    let mut missing = 0;
+    for p in packages {
+        if !stmt.exists(params![eid.as_slice(), p.batch_no, p.position])? {
+            missing += 1;
+        }
+    }
+    Ok(missing)
 }
 
 /// Every committed package in log order with its status (D7.4 input).
@@ -1778,17 +2006,26 @@ pub fn elections_with_uploads(conn: &Connection) -> Result<Vec<ElectionId>, Stor
     Ok(out)
 }
 
-/// Keeps a NACKed package to prove its complaint, and queues the complaint.
+/// A package NACKed at custody: its digest, public bytes and this warden's own ciphertext.
+pub type Quarantined = (Digest, Vec<u8>, Vec<u8>);
+
+/// Keeps a NACKed package with its own ciphertext to prove its complaint, and queues the
+/// complaint.
 pub fn quarantine_packages(
     conn: &mut Connection,
     eid: &ElectionId,
-    packages: &[(Digest, Vec<u8>)],
+    packages: &[Quarantined],
 ) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
-    for (d, bytes) in packages {
+    refuse_destroyed(&tx, eid)?;
+    for (d, bytes, ct) in packages {
         tx.execute(
             "INSERT OR IGNORE INTO quarantine (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)",
             params![eid.as_slice(), d.as_slice(), bytes],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO quarantine_cts (election_id, pkg_digest, ct) VALUES (?1, ?2, ?3)",
+            params![eid.as_slice(), d.as_slice(), ct],
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
@@ -1808,6 +2045,18 @@ pub fn quarantined_bytes(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn
         .prepare_cached("SELECT bytes FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// This warden's own ciphertext of a package NACKed at custody.
+pub fn quarantined_ct(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT ct FROM quarantine_cts WHERE election_id = ?1 AND pkg_digest = ?2")?
         .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?)
 }

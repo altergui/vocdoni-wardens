@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
@@ -68,7 +67,7 @@ async fn submit_retrying(
 }
 
 /// Rows in warden `i`'s `packages` table.
-fn stored_packages(c: &Cluster, i: usize) -> i64 {
+pub fn stored_packages(c: &Cluster, i: usize) -> i64 {
     c.warden_db(i)
         .query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))
         .unwrap()
@@ -116,9 +115,16 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     // q = nu: every warden checked every proof and acked.
     assert_eq!(certs[0].certificate.acks.len(), 3);
     let served = c.client().batch(&e.id, 0).await.unwrap();
+    let public: Vec<_> = (ballots.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.package = wardens_protocol::package::public_form(&e.params, &b.package).unwrap();
+            b
+        })
+        .collect();
     assert_eq!(
-        served.envelopes, ballots,
-        "the hub serves each envelope: package, voter key, signature and proof"
+        served.envelopes, public,
+        "the hub serves each envelope: public package, voter key, signature and proof"
     );
 
     c.close(&e).await;
@@ -170,11 +176,11 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_ct_is_refused_by_the_wardens() {
+async fn verified_altered_cd_is_refused_by_the_wardens() {
     let c = Cluster::start(
-        "v-altered-ct",
+        "v-altered-cd",
         ClusterConfig {
-            alter_offered_ct: true,
+            alter_offered_cd: true,
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )
@@ -276,7 +282,7 @@ async fn verified_one_valid_complaint_excludes() {
     let mut ballots = build_ballots(&e.keys, &honest).await;
     let two = build_corrupt_ballot(&e.keys, 10, vec![1], vec![1, 2]).await;
     let three = build_corrupt_ballot(&e.keys, 11, vec![1], vec![3, 4, 5]).await;
-    let mut x = vec![pkg_digest(&two.package), pkg_digest(&three.package)];
+    let mut x = vec![digest_of(&two.package), digest_of(&three.package)];
     x.sort();
     ballots.push(two);
     ballots.push(three);
