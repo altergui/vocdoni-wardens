@@ -20,7 +20,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -28,14 +28,17 @@ jobs:
         with:
           toolchain: 1.99.1 # matches rust-toolchain.toml
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The browser verifier: the SDK and its wasm exports type-check for wasm32.
+      - run: cargo clippy -p wardens-sdk -p wardens-sdk-wasm --lib --target wasm32-unknown-unknown --locked -- -D warnings
 
   test:
     name: wardens unit and integration tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -53,7 +56,7 @@ jobs:
 
   e2e:
     name: wardens end-to-end tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -66,23 +69,85 @@ jobs:
 
   stark:
     name: stark proof and verified-mode tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: >-
           cargo test --release --locked
           -p wardens-ballot -p wardens-circuit -p wardens-complaint -p wardens-verified -p wardens-e2e-verified -p wardens-wasm
+          -p wardens-sdk-wasm
           -- --test-threads=2
+      # The test-hooks voter test and the ignored wasm32 export check of the shipped build.
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --features test-hooks --test voter
+          the_hook_lists_every_delivery_ciphertext
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --test voter
+          -- --ignored only_the_test_hooks_build_exports_the_ciphertext_hook
+
+  sdk-js:
+    name: typescript sdk (wasm build, checks, size, conformance with the rust vectors)
+    runs-on: self-hosted
+    timeout-minutes: 60
+    env:
+      SDK: "@vocdoni/wardens-sdk"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.15.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
+      - run: |
+          cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+          echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
+      # Production and test-hooks artifacts; the unit tests, the bundle and the conformance run use them.
+      - run: scripts/sdk-wasm-build.sh all
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter "$SDK" run lint
+      - run: pnpm --filter "$SDK" run format:check
+      - run: pnpm --filter "$SDK" exec tsc --noEmit
+      - run: pnpm --filter "$SDK" run test:unit
+      - run: pnpm --filter "$SDK" run build
+      # Generated files: the API types from openapi.json and src/protocol from the wasm.
+      - run: pnpm --filter "$SDK" run gen:api:check
+      - run: pnpm --filter "$SDK" run gen:protocol:check
+      - run: pnpm --filter "$SDK" run size
+      - run: pnpm --filter "$SDK" run docs:check
+      # The packed tarball in Vite, webpack and Node, and the voting page in Chromium.
+      - run: npx --yes playwright-core@1.66.0 install chromium
+      - run: pnpm --filter "$SDK" run test:loading
+      - run: pnpm --filter "$SDK" run test:browser
+      # The vector test, the TypeScript suite on the shipped wasm, then check-js over its outputs.
+      - run: scripts/sdk-conformance.sh
+        env:
+          SKIP_WASM_BUILD: "1"
+      # The test-hooks voter test and the ignored export check of the shipped build.
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --features test-hooks --test voter
+          the_hook_lists_every_delivery_ciphertext
+      - run: >-
+          cargo test --release --locked -p wardens-sdk-wasm --test voter
+          -- --ignored only_the_test_hooks_build_exports_the_ciphertext_hook
 
   release:
     name: release build and simulator smoke
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -90,14 +155,9 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified
+      - run: cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-sim -p wardens-verified -p wardens-cli
       - name: release binaries contain no test hooks
-        run: |
-          for b in wardens-hub warden wardens-sim wardens-hub-verified warden-verified; do
-            n=$(strings "target/release/$b" | grep -cE 'AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys|alter_offered_ct|alter_offered_cd|tamper_catch_up_cts|skip_ct_check' || true)
-            echo "$b: $n"
-            test "$n" -eq 0
-          done
+        run: scripts/no-test-hooks.sh
       - name: simulator smoke (separate processes, 200 voters)
         run: |
           target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
@@ -116,8 +176,8 @@ jobs:
           if-no-files-found: ignore
 
   wasm:
-    name: wasm32 build and known answers
-    runs-on: ubuntu-latest
+    name: wasm32 builds, known answers and the verifier smoke run
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -127,8 +187,112 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown --locked
+      # The root package.json names pnpm, which setup-node would try to cache; this job uses node only.
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+          package-manager-cache: false
+      # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
+      - run: |
+          cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+          echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
       - run: scripts/wasm-kat.sh
+      - run: scripts/wasm-verify-smoke.sh
+
+  explorer:
+    name: explorer and sdk lint, tests, build and api document
+    runs-on: self-hosted
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.15.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      # A job-local root: self-hosted runners share ~/.cargo, whose bin other jobs may change.
+      - run: |
+          cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+          echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
+      # Every package's lint and tests, and the explorer's mock suite, run on the built SDK: the
+      # wasm first, then the SDK's dist.
+      - run: scripts/sdk-wasm-build.sh production
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @vocdoni/wardens-sdk build
+      - run: pnpm -r lint
+      - run: pnpm -r test
+      - run: pnpm -r build
+      - run: pnpm gen:api:check
+      - run: pnpm --package=@redocly/cli@2.93.0 dlx redocly lint apps/explorer/openapi.json
+      - run: pnpm --filter wardens-explorer exec playwright install chromium
+      - run: pnpm --filter wardens-explorer e2e:mock
+
+  docker-e2e:
+    name: docker test network, sdk e2e and explorer playwright suite
+    runs-on: self-hosted
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      # buildx's type=gha cache needs the runtime token inside run steps.
+      - uses: crazy-max/ghaction-github-runtime@v3
+      # The Dockerfiles' cache mounts (cargo registry, git and target; pnpm store) live in the
+      # builder, carried across runs per lockfile pair. Only main pushes save them: actions/cache's
+      # post step runs after the dance's, which extracts them. Pull requests only restore.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        id: mounts-save
+        with:
+          path: buildkit-mounts
+          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: buildkit-mounts-
+      - if: steps.mounts-save.outcome == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: buildkit-mounts
+          key: buildkit-mounts-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: buildkit-mounts-
+      - uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          cache-map: |
+            {
+              "buildkit-mounts/cargo-registry": "/usr/local/cargo/registry",
+              "buildkit-mounts/cargo-git": "/usr/local/cargo/git",
+              "buildkit-mounts/target": "/src/target",
+              "buildkit-mounts/pnpm-store": "/root/.local/share/pnpm/store"
+            }
+          skip-extraction: ${{ steps.mounts-save.outcome == 'skipped' || steps.mounts-save.outputs.cache-hit == 'true' }}
+      - name: disk before the e2e
+        run: df -h
+      # Self-hosted runners share a docker host: free ports and a project name of this run.
+      - name: host ports and compose project of this run
+        env:
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          port() { python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'; }
+          {
+            echo "EXPLORER_PORT=$(port)"
+            echo "STOCK_HUB_PORT=$(port)"
+            echo "VERIFIED_HUB_PORT=$(port)"
+            echo "COMPOSE_PROJECT_NAME=wardens-e2e-$RUN"
+          } >> "$GITHUB_ENV"
+      - run: docker/e2e.sh
+        env:
+          E2E_CACHE: gha
+          E2E_OUT_DIR: ${{ runner.temp }}/e2e-out
+      - name: disk after the e2e
+        if: always()
+        run: df -h
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: docker-e2e
+          path: ${{ runner.temp }}/e2e-out
+          if-no-files-found: ignore

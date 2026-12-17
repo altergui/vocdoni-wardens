@@ -1,0 +1,88 @@
+# Wardens explorer
+
+A read-only web explorer for a [vocdoni-wardens](../../README.md) hub. It browses what a hub publishes (elections, batches, ballots, results, wardens) and re-checks it in the browser: a whole election, or one ballot receipt, with the protocol's Rust verifier compiled to WebAssembly.
+
+The explorer is a static single-page app. It talks to no backend of its own, only to the hub it is pointed at, and that hub can be changed in the UI.
+
+The theme, layout and generic components derive from [explorer-ng](https://github.com/vocdoni/explorer-ng), Vocdoni's explorer for its voting chain. Vocdoni owns that code and relicenses the copied parts under this repository's BUSL-1.1; this app has no licence of its own. All hub access and verification goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js), which lives in the same pnpm workspace; its [README](../../packages/wardens-sdk-js/README.md) and guides cover the API the explorer uses. The hub side is the [explorer API](../../SPEC.md#135-explorer-api) under `/explorer/v1`, whose OpenAPI document is committed as [`openapi.json`](openapi.json).
+
+## Reading is not verifying
+
+Two kinds of information are on screen, and the UI keeps them apart:
+
+- **Reported by the hub.** Every list, figure and status comes from the hub's JSON API as it is. A hub can show anything. These sections carry a "Reported by the hub" label.
+- **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
+
+### Verified elections: fields and lanes
+
+A verified election packs its ballot's fields into lanes: the `numFields` and `maxValue` of its signed parameters, the partial sums and every tally are the lanes'. The explorer shows the ballot instead. It reads the election's policy from the hub (`GET /v1/elections/{id}/policy`) and decodes the lanes in WASM (`sdk.verifier.decodeTally`, `sdk.verifier.describePolicy`):
+
+- The Result section decodes the published tally with the hub's policy and says so: it is the hub's word.
+- A check's report decodes its own tally only with a policy of the parameters the check authenticated.
+- Parameters show the ballot's fields, value range and rules from the policy, and the signed numbers as "Packed lanes" and "Lane maximum".
+
+The packed lanes stay one click away. If the policy cannot be read or does not decode, the lanes are shown and named as lanes.
+
+### The trust anchor
+
+A check needs to know which wardens are genuine. That is the **trusted-wardens list**: one `<SLH-DSA public key hex> <name>` per line, the same file the wardens and the Rust SDK use. Where it comes from decides what a pass is worth:
+
+| Source | How | What a pass means |
+|---|---|---|
+| Your list | Paste or upload it in the hub menu (header), per hub | An independent check, as independent as the place you got the list from |
+| The operator's list | The explorer's operator configured a list URL for this hub | You trust whoever runs this explorer; the UI says "supplied by this explorer's operator" |
+| None | You run a "self-consistency check" | Only that the hub agrees with the warden list it serves itself. The UI never says "verified" for it; it says "Consistent with this hub's own warden list (not an independent check)", and a receipt's fate reads "Counted according to this hub's own warden list", never a green "Counted" |
+
+The UI shows the list's source and SHA-256 before a run, wherever a check can be started; the SHA-256 comes from the WASM, which is loaded only on pages that show the trust anchor (an election, the receipt page, the wardens page or the hub menu). Lists are stored per hub in this browser; switching hub never carries a list over, and a missing or malformed list is an error, never a reason to use another one. Get the list from the election's organizer or from the wardens, not from the hub you are checking.
+
+A verdict is also only as honest as the site that served you this code. If you need independence, host the explorer yourself or run `wardens-cli verify election` and `wardens-cli verify receipt` ([CLI](../../README.md#cli)); they exit 0 for `verified` (for a receipt: verified and counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else.
+
+### Limits
+
+- The browser refuses elections above 100,000 ballots, or 2,000 when every ballot proof is checked, and shows the equivalent `wardens-cli` command. The limit is a browser tab's memory: the SDK in Node and `wardens-cli` have none.
+- A pass covers the counted set the hub served and authenticated. It does not show that every election is listed, or that every submitted ballot was admitted.
+- Stock (unverified) elections have weaker guarantees for ballot validity and exclusions; the report says so (SPEC §15.2).
+- The hub sees which receipt you check and from which address. The receipt page keeps the ids in the URL fragment (`/verify#<electionId>/<pkgDigest>`), so the site hosting the explorer does not.
+
+## Development
+
+Node 22 and pnpm (through corepack). Install once at the repository root; the workspace links the SDK. The explorer imports the SDK's build (`dist/`), so build it once, and again after changing the SDK; that needs Rust and `wasm-bindgen-cli` (the script names the version).
+
+```bash
+pnpm install                                  # repository root
+scripts/sdk-wasm-build.sh production          # repository root: the verifier's .wasm
+pnpm --filter @vocdoni/wardens-sdk build      # repository root: the SDK's dist/
+cd apps/explorer
+pnpm dev:mock        # http://localhost:3000 with mock hubs and a scripted verifier, no hub needed
+pnpm dev             # against a real hub (VITE_HUB_URL, default http://localhost:8700)
+pnpm lint            # tsc --noEmit + eslint, zero warnings
+pnpm test            # vitest unit tests
+pnpm build           # production build in dist/
+pnpm e2e:mock        # Playwright against vite with the mocks (pnpm exec playwright install chromium once)
+pnpm e2e             # Playwright against a deployed explorer and real hubs
+pnpm screenshots     # page gallery, light/dark, desktop/phone, into SCREENSHOT_DIR
+```
+
+`pnpm e2e` reads `EXPLORER_URL`, `STOCK_HUB_URL`, `VERIFIED_HUB_URL`, `STOCK_TRUSTED_URL`, `VERIFIED_TRUSTED_URL`, and optionally `VERIFIED_RECEIPT_FILE`, `STOCK_TALLY`, `VERIFIED_TALLY` and `E2E_DEMO_FILE` (the SDK e2e's `demo.json`) (see `e2e/env.ts`). The hub URLs must be the ones the browser can reach. `docker/e2e.sh` runs it on the test network with `E2E_STRICT=1`, which requires all of them and fails the run on any skipped test; its Playwright container uses host networking, which Docker Desktop must have enabled ([Docker test network](../../README.md#docker-test-network)).
+
+The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a verified hub at `http://localhost:8701` with elections in every state, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
+
+### The verifier
+
+The in-browser checks run on `@vocdoni/wardens-sdk`, whose WASM module is built by `scripts/sdk-wasm-build.sh` and bundled by Vite as an asset with its sha256 pinned in the SDK. `pnpm build` builds the module, then the SDK, then the app; `docker/explorer.Dockerfile` does the same.
+
+## Configuration
+
+The hub URL is taken, in this order, from: the reader's choice in the hub menu (localStorage), the runtime config, the build-time `VITE_HUB_URL`, then `http://localhost:8700`. It is never read from the page address.
+
+| Runtime (container env) | Build time | Meaning |
+|---|---|---|
+| `EXPLORER_HUB_URL` | `VITE_HUB_URL` | The hub the explorer opens on |
+| `EXPLORER_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser (same origin, or with CORS) |
+| | `VITE_API_MOCK`, `VITE_VERIFY_MOCK` | Development only: mock hubs, scripted verifier |
+
+`docker/entrypoint.sh` writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/nginx/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`, repeatable, `*` or a bare `http(s)://host[:port]`); an https explorer needs an https hub, or the browser blocks the requests as mixed content. A hub without the flag sends no CORS headers, and the browser reports a network error that looks like an outage. The explorer only reads, so it never needs `--cors-write-origin`.
+
+## Docker
+
+`docker/explorer.Dockerfile` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs a stock and a verified hub with their wardens and the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt` as operator lists. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).

@@ -1,0 +1,72 @@
+//! wasm-bindgen exports of the SDK for a browser Web Worker or Node (SDK spec §9). Each export
+//! wraps a Rust function the native tests call. Errors are the plain objects of [`errors`];
+//! structured results are JSON strings of explicit DTOs.
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+// Shared: the error value of every export.
+pub mod errors;
+pub use errors::{Error, Kind};
+
+// Core: versions and self test.
+pub mod meta;
+pub use meta::{self_test, versions};
+
+// Core: the trusted list.
+pub mod trust;
+pub use trust::{TrustedSet, trusted_parse};
+
+// Core: keys and the signer contract.
+pub mod keys;
+pub use keys::{
+    Purpose, SecretKey, SignRequestInfo, key_from_seed, key_generate, sign_request_check,
+    signing_message, verify_signature, voter_id,
+};
+
+// Core: decoders of single hub responses and the receipt parse.
+pub mod decode;
+pub use decode::{
+    decode_api_error, decode_election_state, decode_package_status, decode_result, decode_wardens,
+    receipt_check,
+};
+
+// Organizer: prepare and check drafts, the create, close and extend requests and answers.
+pub mod organizer;
+pub use organizer::{
+    Draft, ParamsJson, PreparedOut, close_request, close_response, close_signing,
+    election_create_request, election_create_response, election_create_signing, election_draft,
+    election_open_params, election_prepare, extend_request, extend_response, extend_signing,
+    prepared_check,
+};
+
+// Voter and CSP: open and bind the election, build, sign, submit and certify one ballot; the
+// credential a CSP key signs.
+pub mod csp;
+pub mod voter;
+pub use csp::{credential_assemble, credential_signing, credential_verify};
+#[cfg(feature = "test-hooks")]
+pub use voter::envelope_ciphertexts;
+pub use voter::{
+    KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_verified, ballot_prepare_with,
+    batch_certified, cast_at, cast_at_behind, census_weight, credential_open, envelope_describe,
+    keyset_open, policy_open, policy_view, submit_request, submit_response, verify_rejection,
+};
+
+// Verifier: the whole-election check and the light receipt check, with their JSON report.
+#[cfg(target_arch = "wasm32")]
+mod js;
+pub mod report;
+pub mod verify;
+pub use report::{
+    CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport, Report, ReportCode,
+    TrustSource, Verdict,
+};
+pub use verify::{check_receipt, check_receipt_bytes, verify_election, verify_election_bytes};

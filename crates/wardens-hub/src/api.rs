@@ -2,7 +2,7 @@
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rand::RngExt;
@@ -12,6 +12,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::error::ParamsError;
@@ -33,16 +34,15 @@ use crate::error::{HubError, api_error, batch_rejected};
 use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
-pub fn router(app: AppState) -> Router {
-    Router::new()
+/// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
+/// with the `POST`s (under `write_cors`) and the warden WebSocket, which never carries CORS headers.
+pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLayer>) -> Router {
+    let read = Router::new()
         .route(routes::HEALTH, get(health))
-        .route(routes::ELECTIONS, post(create_election))
         .route(routes::ELECTION, get(get_election))
         .route(routes::CENSUS, get(get_census))
-        .route(routes::BATCHES, post(submit_batch))
         .route(routes::BATCH, get(get_batch))
         .route(routes::BATCH_PACKAGES, get(get_batch_packages))
-        .route(routes::CLOSE, post(close_election))
         .route(routes::LOG, get(get_log))
         .route(routes::MANIFEST, get(get_manifest))
         .route(routes::EXCLUSIONS, get(get_exclusions))
@@ -54,11 +54,96 @@ pub fn router(app: AppState) -> Router {
         .route(routes::READY, get(get_ready))
         .route(routes::READY_STATUS, get(get_ready_status))
         .route(routes::PACKAGE, get(get_package))
-        .route(routes::EXTEND, post(extend_tally_deadline))
+        .route(routes::POLICY, get(get_policy))
         .route(routes::WARDENS, get(get_wardens))
+        .nest(crate::explorer::PREFIX, crate::explorer::router())
+        // Inside the layer, so a browser can read it.
+        .fallback(no_route);
+    let read = match cors {
+        Some(cors) => read.layer(cors),
+        None => read,
+    };
+    let posts = Router::new()
+        .route(routes::ELECTIONS, post(create_election))
+        .route(routes::BATCHES, post(submit_batch))
+        .route(routes::CLOSE, post(close_election))
+        .route(routes::EXTEND, post(extend_tally_deadline))
+        .layer(DefaultBodyLimit::disable());
+    // Handler errors and body-limit refusals come out through the layer, so they carry the headers.
+    let posts = match write_cors {
+        Some(cors) => posts.layer(cors),
+        None => posts,
+    };
+    Router::new()
         .route(routes::SESSION, get(sessions::ws_handler))
-        .layer(DefaultBodyLimit::disable())
+        .merge(posts)
+        .merge(read)
         .with_state(app)
+}
+
+/// Axum's empty 404, or the explorer's JSON one under its prefix.
+async fn no_route(uri: axum::http::Uri) -> Response {
+    crate::explorer::not_found(uri.path()).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+/// The CORS layer of the read router for `origins` (`--cors-origin`), `None` when empty: `*`
+/// alone allows any origin, otherwise each must be a bare `http(s)://host[:port]`.
+pub fn cors_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
+    let methods = [Method::GET, Method::HEAD, Method::OPTIONS];
+    cors_for(origins, &methods, &[])
+}
+
+/// The CORS layer of the `POST` routes for `origins` (`--cors-write-origin`), validated as for
+/// [`cors_layer`]; browsers may send `content-type`.
+pub fn cors_write_layer(origins: &[String]) -> Result<Option<CorsLayer>, String> {
+    cors_for(
+        origins,
+        &[Method::POST, Method::OPTIONS],
+        &[header::CONTENT_TYPE],
+    )
+}
+
+fn cors_for(
+    origins: &[String],
+    methods: &[Method],
+    allow_headers: &[header::HeaderName],
+) -> Result<Option<CorsLayer>, String> {
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    let allow = if origins.iter().any(|o| o == "*") {
+        if origins.len() > 1 {
+            return Err("cors origin '*' excludes every other origin".into());
+        }
+        AllowOrigin::any()
+    } else {
+        let list = origins
+            .iter()
+            .map(|o| parse_origin(o))
+            .collect::<Result<Vec<_>, _>>()?;
+        AllowOrigin::list(list)
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(allow)
+            .allow_methods(methods.to_vec())
+            .allow_headers(allow_headers.to_vec())
+            .expose_headers([header::RETRY_AFTER])
+            .max_age(std::time::Duration::from_secs(600)),
+    ))
+}
+
+/// An origin as browsers send it: scheme, host and optional port, no path (no trailing `/`).
+fn parse_origin(o: &str) -> Result<HeaderValue, String> {
+    let bad = || format!("cors origin {o:?} is not an http(s)://host[:port] origin");
+    let rest = o
+        .strip_prefix("https://")
+        .or_else(|| o.strip_prefix("http://"))
+        .ok_or_else(bad)?;
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
+        return Err(bad());
+    }
+    HeaderValue::from_str(o).map_err(|_| bad())
 }
 
 /// An `ApiError` as an HTTP response (status from `ErrorCode::http_status`).
@@ -134,8 +219,26 @@ pub(crate) const CONTROL_BUDGET_KIB: usize = 16 * SMALL_BODY_BYTES / 1024;
 /// Longest read of a close or extension body.
 const SMALL_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Most concurrent reads of the routes that build large responses (census, log, batches).
-pub(crate) const HEAVY_READS: usize = 2;
+/// Seats for the reads that build large responses (census, log, batches): `reserved` serve only
+/// requests that do not look like a browser's ([`heavy_read`]), `open` serve any.
+pub struct HeavySeats {
+    open: Arc<tokio::sync::Semaphore>,
+    reserved: Arc<tokio::sync::Semaphore>,
+}
+
+impl HeavySeats {
+    /// `n` seats, `n / 2` of them reserved.
+    pub fn new(n: usize) -> HeavySeats {
+        HeavySeats {
+            open: Arc::new(tokio::sync::Semaphore::new(n - n / 2)),
+            reserved: Arc::new(tokio::sync::Semaphore::new(n / 2)),
+        }
+    }
+}
+
+/// Largest policy the policy route serves: `wardens_ballot::params::MAX_POLICY_LEN`, pinned by a
+/// test in `wardens-verified` (the hub does not depend on the STARK crates).
+pub const MAX_POLICY_BYTES: usize = 8192;
 
 /// Reads a POST body of at most `limit` bytes (`BodyTooLarge` over it, AC-E20), its declared or
 /// maximal length first reserved in `body_budget` (`Busy` without room within `batch_queue_wait`).
@@ -293,14 +396,25 @@ where
     Body::from_stream(stream)
 }
 
-/// A seat for a large response; `Busy` if none frees within `batch_queue_wait`.
-async fn heavy_read(app: &AppState) -> Result<OwnedSemaphorePermit, ApiErr> {
-    match tokio::time::timeout(
-        app.config.batch_queue_wait,
-        app.heavy_reads.clone().acquire_owned(),
-    )
-    .await
-    {
+/// A seat for a large response; `Busy` if none frees within `batch_queue_wait`. A request with
+/// an `Origin`, `Sec-Fetch-Site` or `Sec-Fetch-Mode` header (a browser) waits for an open seat
+/// only; best effort, since no-cors requests to a plain-http hub carry none of them.
+async fn heavy_read(app: &AppState, headers: &HeaderMap) -> Result<OwnedSemaphorePermit, ApiErr> {
+    let seats = &app.heavy_reads;
+    let browser = [header::ORIGIN.as_str(), "sec-fetch-site", "sec-fetch-mode"]
+        .into_iter()
+        .any(|h| headers.contains_key(h));
+    let seat = async {
+        if browser {
+            return seats.open.clone().acquire_owned().await;
+        }
+        tokio::select! {
+            biased;
+            p = seats.reserved.clone().acquire_owned() => p,
+            p = seats.open.clone().acquire_owned() => p,
+        }
+    };
+    match tokio::time::timeout(app.config.batch_queue_wait, seat).await {
         Ok(Ok(p)) => Ok(p),
         Ok(Err(_)) => Err(unavailable()),
         Err(_) => Err(err(ErrorCode::Busy, "too many large reads at once")),
@@ -748,9 +862,13 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
 }
 
 /// `NotFound` for an unknown election and for a CSP election, which has no census.
-async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn get_census(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
     let eid = parse_id(&id)?;
-    let seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app, &headers).await?;
     let census = app
         .db
         .query(move |c| {
@@ -767,9 +885,13 @@ async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
     ok_heavy(&app, &CensusResponse { census }, seat)
 }
 
-async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn get_log(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
     let eid = parse_id(&id)?;
-    let seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app, &headers).await?;
     let entries = app
         .db
         .query(move |c| {
@@ -786,12 +908,13 @@ async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResu
 async fn get_batch(
     State(app): State<AppState>,
     Path((id, n)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app, &headers).await?;
     let (entry, envelopes) = app
         .db
         .query(move |c| store::batch(c, &eid, n))
@@ -803,12 +926,13 @@ async fn get_batch(
 async fn get_batch_packages(
     State(app): State<AppState>,
     Path((id, n)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app, &headers).await?;
     let (entry, envelopes) = app
         .db
         .query(move |c| store::batch_packages(c, &eid, n))
@@ -1059,6 +1183,25 @@ async fn extend_tally_deadline(
             err(ErrorCode::InvalidState, "election is terminal"),
         )),
     }
+}
+
+/// The registered ballot policy of a verified election (`HubConfig::policy_source`), unsigned:
+/// a client binds it to the election's params before trusting it. 404 when none is registered.
+async fn get_policy(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let policy = app
+        .config
+        .policy_source
+        .as_ref()
+        .and_then(|source| source(&eid))
+        .ok_or_else(|| err(ErrorCode::NotFound, "no registered policy"))?;
+    if policy.len() > MAX_POLICY_BYTES {
+        return Err(err(
+            ErrorCode::Internal,
+            "registered policy over its size cap",
+        ));
+    }
+    Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], policy).into_response())
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

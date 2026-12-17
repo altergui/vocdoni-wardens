@@ -16,6 +16,7 @@ pub mod api;
 pub mod config;
 pub mod custody;
 pub mod error;
+pub mod explorer;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 pub mod registry;
@@ -139,7 +140,9 @@ pub struct AppInner {
     /// uploads never keep an organizer from closing.
     pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
-    pub heavy_reads: Arc<tokio::sync::Semaphore>,
+    pub heavy_reads: api::HeavySeats,
+    /// The explorer API's own read-only connections and admission.
+    pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
     organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
@@ -285,6 +288,11 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             "tally_deadline must be at most MAX_TALLY_DEADLINE ({MAX_TALLY_DEADLINE} s)"
         )));
     }
+    if config.heavy_reads == 0 {
+        return Err(HubError::Config("heavy_reads must be at least 1".into()));
+    }
+    let cors = api::cors_layer(&config.cors_origins).map_err(HubError::Config)?;
+    let write_cors = api::cors_write_layer(&config.cors_write_origins).map_err(HubError::Config)?;
     let organizers = organizers(&config)?;
     create_data_dir(&config.data_dir).map_err(|e| {
         HubError::Config(format!(
@@ -306,14 +314,20 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             )
         })
         .collect();
-    let (conn, readers) = tokio::task::spawn_blocking(move || {
+    let budget = config.explorer_work_budget;
+    #[cfg(feature = "test-hooks")]
+    let explorer_delay = config.explorer_query_delay;
+    let (conn, readers, explorer) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         store::sync_wardens(&mut conn, &rows)?;
         let readers = (0..store::READ_CONNECTIONS)
             .map(|_| store::open_reader(&path))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, store::HubStoreError>((conn, readers))
+        let explorer = explorer::reader::Readers::open(&path, budget)?;
+        #[cfg(feature = "test-hooks")]
+        let explorer = explorer.with_delay(explorer_delay);
+        Ok::<_, store::HubStoreError>((conn, readers, explorer))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
@@ -334,7 +348,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let app = AppState(Arc::new(AppInner {
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
-        heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
+        heavy_reads: api::HeavySeats::new(config.heavy_reads),
+        explorer,
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),
@@ -368,7 +383,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         let h = spawn_worker(app.clone(), eid);
         let _ = h.cmds.try_send(ElectionCmd::Tick);
     }
-    let router = api::router(app.clone());
+    let router = api::router(app.clone(), cors, write_cors);
     let signal_app = app.clone();
     let serve = tokio::spawn(async move {
         let r = axum::serve(listener, router)

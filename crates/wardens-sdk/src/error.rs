@@ -120,6 +120,10 @@ pub enum ReceiptError {
     NotCounted(NotCounted),
     #[error("the election is {0:?}: no verified tally")]
     NoTally(ElectionState),
+    /// Light check: the authenticated params are not the receipt's. The receipt is unsigned, so
+    /// this proves nothing about the hub's data.
+    #[error("the receipt's params are not the election's authenticated params")]
+    ReceiptParams,
 }
 
 #[derive(Debug, Error)]
@@ -151,6 +155,8 @@ pub enum SdkError {
     CommitteeUnavailable { needed: usize, available: usize },
     #[error("the election has no key set yet")]
     KeySetNotReady,
+    #[error("the election has no manifest yet: it is not closed")]
+    NotClosed,
     #[error("election failed: {0:?}")]
     ElectionFailed(ElectionState),
     #[error("timed out waiting for {0}")]

@@ -1,0 +1,53 @@
+# Publishes the wardens and explorer images to GHCR on every push to main. The Railway testnet
+# services track `latest` with Railway's image auto-updates, so a new image redeploys them; the
+# immutable `sha-<commit>` tags allow pinning or rollback.
+name: images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish ${{ matrix.image }}
+    runs-on: self-hosted
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: wardens
+            dockerfile: docker/wardens.Dockerfile
+          - image: wardens-explorer
+            dockerfile: docker/explorer.Dockerfile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ghcr.io/vocdoni/${{ matrix.image }}:sha-${{ github.sha }}
+            ghcr.io/vocdoni/${{ matrix.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
