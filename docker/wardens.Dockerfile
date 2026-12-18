@@ -5,10 +5,10 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-verified -p wardens-cli \
+    cargo build --release --locked -p wardens-hub -p wardens-node -p wardens-verified -p wardens-cli -p wardens-gate \
       --features wardens-verified/parallel \
     && mkdir /out \
-    && for b in wardens-hub warden wardens-hub-verified warden-verified wardens-cli; do \
+    && for b in wardens-hub warden wardens-hub-verified warden-verified wardens-cli wardens-gate; do \
          cp target/release/$b /out/; \
        done \
     && scripts/no-test-hooks.sh /out/*
@@ -19,8 +19,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin wardens \
-    && mkdir -p /data /net /trusted /policies \
-    && chown wardens:wardens /data /net /trusted /policies \
+    && mkdir -p /data /net /trusted /policies /outbox \
+    && chown wardens:wardens /data /net /trusted /policies /outbox \
     && chmod 0700 /data
 COPY --from=build /out/ /usr/local/bin/
 COPY docker/init/testnet-init.sh /usr/local/bin/testnet-init

@@ -1,10 +1,14 @@
 import { Box, Flex, Stack, Text } from '@chakra-ui/react'
-import type { FieldTally } from '~api/hooks'
-import { TallyView } from '~components/election/TallyView'
+import { bytes, HashDisplay } from '@vocdoni/wardens-ui'
+import { LuCircleAlert, LuCircleCheck, LuTriangleAlert } from 'react-icons/lu'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
-import { bytes, HashDisplay, Notice } from '@vocdoni/wardens-ui'
+import { TechnicalDetails } from '~components/shared/TechnicalDetails'
+import { TEXT } from '~election/present'
+import { REPLACED_ADVICE, REPLACED_NEXT, REPLACED_ORGANIZER } from '~verify/journey'
 import type { VerificationReport } from '~types/api'
 import { presentReport, trustSourceLabel } from '~verify/present'
+
+const AUDIT_TITLE = 'For auditors: details of this check'
 
 const CHECKS: Record<VerificationReport['checkKind'], string> = {
   full: 'Whole election',
@@ -16,9 +20,6 @@ const CONSISTENCY: Record<NonNullable<VerificationReport['consistency']>, string
   consistent: 'consistent',
   noCrossCheck: 'no cross-check',
 }
-
-const sameTally = (a: string[] | null | undefined, b: string[] | null | undefined) =>
-  Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
 
 interface FateProps {
   receipt: NonNullable<VerificationReport['receipt']>
@@ -36,32 +37,34 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
     if (receipt.finalForVoter === false) reasons.push('the same voter cast a later ballot, which replaces it')
     if (receipt.excluded === true) reasons.push('it was excluded from the count')
   }
-  const palette = selfConsistency ? 'orange' : receipt.counted ? 'green' : 'red'
-  const fate = receipt.counted ? 'Counted' : 'Not counted'
+  // Replaced by the voter's own later ballot, and nothing else: no fault, so no red.
+  const replaced = !receipt.counted && receipt.logged !== false && receipt.finalForVoter === false && receipt.excluded !== true
+  const palette = selfConsistency ? 'orange' : receipt.counted ? 'green' : replaced ? 'gray' : 'red'
+  const fate = receipt.counted ? 'Counted' : replaced && !selfConsistency ? 'Replaced by a newer vote from the same voter' : 'Not counted'
   const label = selfConsistency ? `${fate} according to this hub's own warden list` : fate
   const finding = receipt.counted
-    ? 'it is in the counted set that the tally was computed from.'
+    ? 'it is one of the ballots the results were added up from.'
     : reasons.length > 0
-      ? `it is not in the counted set: ${reasons.join(', and ')}.`
+      ? `it is not one of the counted ballots: ${reasons.join(', and ')}.`
       : light
-        ? 'it is not in the counted set. The light check cannot tell why; run the full check to find out.'
-        : 'it is not in the counted set.'
+        ? 'it is not one of the counted ballots. The light check cannot tell why; run the full check to find out.'
+        : 'it is not one of the counted ballots.'
   const sentence = selfConsistency
     ? `By the hub's own warden list, ${finding} This is not an independent check.`
     : finding.charAt(0).toUpperCase() + finding.slice(1)
-
   return (
     <Box
       border='1px solid'
       borderColor='border'
       borderRadius='md'
-      p={3}
+      p={4}
       data-testid='receipt-fate'
       data-counted={String(receipt.counted)}
       data-tone={palette}
+      data-replaced={replaced || undefined}
     >
       <Flex align='center' gap={2} wrap='wrap'>
-        <Text fontSize='sm' fontWeight='bold'>
+        <Text fontSize='md' fontWeight='bold'>
           This ballot
         </Text>
         {/* A box, not a Tag: tags clamp to one line, and the self-consistency label is long. */}
@@ -72,40 +75,66 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
           borderRadius='sm'
           px={2}
           py={0.5}
-          fontSize='sm'
-          fontWeight='medium'
+          fontSize='md'
+          fontWeight='bold'
           maxW='full'
         >
           {label}
         </Box>
       </Flex>
-      <Box mt={1}>
-        <HashDisplay value={receipt.pkgDigest} full copyLabel='Package digest' />
-      </Box>
       <Text fontSize='sm' mt={1}>
         {sentence}
       </Text>
+      {replaced && (
+        <Text fontSize='sm' mt={1} data-testid='replaced-advice'>
+          {REPLACED_ADVICE}
+        </Text>
+      )}
+      {replaced && (
+        <Text fontSize='sm' mt={1} data-testid='replaced-next'>
+          {REPLACED_NEXT}
+        </Text>
+      )}
+      {replaced && (
+        <Text fontSize='sm' mt={1} color='fg.muted' data-testid='replaced-organizer'>
+          {REPLACED_ORGANIZER}
+        </Text>
+      )}
+      <Flex align='center' gap={2} mt={2} fontSize='xs' color='fg.muted' wrap='wrap'>
+        <Text>Ballot fingerprint, for auditors</Text>
+        <HashDisplay value={receipt.pkgDigest} copyLabel='Package digest' left={12} right={8} />
+      </Flex>
     </Box>
   )
 }
 
 interface Props {
   report: VerificationReport
-  /** The report's tally as ballot fields (`useFieldTally` with the report's `paramsDigest`). */
-  fields: FieldTally
-  /** The hub's JSON tally, to flag a difference from what the check computed. */
-  hubTally?: string[] | null
+  /**
+   * Whether the check's totals are the ones the hub publishes; `undefined` where no totals are
+   * on the page. The totals themselves are drawn once, in the result block.
+   */
+  matchesPublished?: boolean
 }
 
 /**
- * One run's report: the verdict badge, what it means, the tally the check computed, and the
- * caveats. Rendered only for the run the page still asks about (see `useVerification`).
+ * One run's report: the verdict, what it means and its caveats, never a tally. Rendered only for
+ * the run the page still asks about (see `useVerification`).
  */
-export const ReportView = ({ report, fields, hubTally }: Props) => {
+export const ReportView = ({ report, matchesPublished }: Props) => {
   const view = presentReport(report)
+  // A receipt's fields are answers only in a verified report; otherwise they are defaults.
+  const fate = report.verdict === 'verified' ? report.receipt : null
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
+      {/* First, and apart from the verdict: the verdict below is about the election, not this ballot. */}
+      {fate && <ReceiptFate receipt={fate} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />}
       <Box>
+        {fate && (
+          <Text fontSize='sm' fontWeight='bold' mb={2} data-testid='verdict-scope'>
+            {report.checkKind === 'light' ? 'The wardens’ signed list of counted ballots' : 'The election as a whole'}
+          </Text>
+        )}
         {/* A plain box, not a Tag: tags clamp to one line, and this label must never be cut short. */}
         <Box
           display='inline-block'
@@ -130,8 +159,27 @@ export const ReportView = ({ report, fields, hubTally }: Props) => {
         <Text mt={2} fontSize='sm'>
           {view.summary}
         </Text>
+        {view.caveat && (
+          <Flex align='flex-start' gap={2} mt={2} fontSize='sm' data-testid='verdict-caveat'>
+            <Box fontSize='18px' lineHeight={1} mt='1px' color='orange.fg' aria-hidden>
+              <LuTriangleAlert />
+            </Box>
+            <Text fontWeight='medium'>{view.caveat}</Text>
+          </Flex>
+        )}
       </Box>
-
+      {view.showTally && matchesPublished !== undefined && (
+        <Flex align='flex-start' gap={2} fontSize='sm' data-testid='check-match' data-match={String(matchesPublished)}>
+          <Box fontSize='18px' lineHeight={1} mt='1px' color={matchesPublished ? 'green.fg' : 'red.fg'} aria-hidden>
+            {matchesPublished ? <LuCircleCheck /> : <LuCircleAlert />}
+          </Box>
+          <Text fontWeight='medium'>
+            {matchesPublished
+              ? `The count your browser made ${TEXT.matches}.`
+              : 'The count your browser made differs from the published results. The results on this page now show your browser’s numbers.'}
+          </Text>
+        </Flex>
+      )}
       {report.error && (
         <Box bg='bg.muted' borderRadius='sm' p={3}>
           <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide'>
@@ -142,75 +190,53 @@ export const ReportView = ({ report, fields, hubTally }: Props) => {
           </Text>
         </Box>
       )}
-
-      {/* A receipt's fields are answers only in a verified report; otherwise they are defaults. */}
-      {report.verdict === 'verified' && report.receipt && (
-        <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} selfConsistency={view.selfConsistency} />
-      )}
-
-      {view.showTally && report.tally && (
-        <Box>
-          <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-            {view.selfConsistency ? 'Tally recomputed by the check (not independently verified)' : 'Tally computed by the check'}
-          </Text>
-          <TallyView
-            tally={report.tally}
-            fields={fields}
-            label='Tally computed by the check'
-            lanesLabel='Packed lanes computed by the check'
-            decodedNote={
-              view.selfConsistency
-                ? 'Decoded from the packed lanes with the policy of the parameters this check read from the hub.'
-                : 'Decoded from the packed lanes with the policy bound to the parameters this check authenticated.'
-            }
-          />
-          {hubTally !== undefined && !sameTally(report.tally, hubTally) && (
-            <Box mt={2}>
-              <Notice status='error' title='This differs from the tally the hub reports'>
-                Trust the check, not the hub’s page.
-              </Notice>
-            </Box>
-          )}
-        </Box>
-      )}
-
-      <DetailGrid columns={{ base: 1, sm: 2 }} gap={4}>
-        <DetailRow label='Check'>{CHECKS[report.checkKind]}</DetailRow>
-        <DetailRow label='Trust anchor'>
-          <Text as='span' color={view.selfConsistency ? 'orange.fg' : undefined}>
-            {trustSourceLabel(report.trustSource)}
-          </Text>
-          {report.trustListSha256 && (
-            <Box>
-              <HashDisplay value={report.trustListSha256} copyLabel='Trusted list SHA-256' left={12} right={8} />
-            </Box>
-          )}
-        </DetailRow>
-        {report.state && <DetailRow label='State the check proved'>{report.state.replace(/_/g, ' ')}</DetailRow>}
-        {report.consistency && <DetailRow label='Partial sums'>{CONSISTENCY[report.consistency]}</DetailRow>}
-        {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
-        <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
-        {report.manifestHead && (
-          <DetailRow label='Manifest head'>
-            <HashDisplay value={report.manifestHead} copyLabel='Manifest head' />
-          </DetailRow>
-        )}
-        {report.paramsDigest && (
-          <DetailRow label='Params digest'>
-            <HashDisplay value={report.paramsDigest} copyLabel='Params digest' />
-          </DetailRow>
-        )}
-      </DetailGrid>
-
-      {view.notes.length > 0 && (
+      {view.notes.some((note) => note !== view.caveat) && (
         <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted' aria-label='What this check covers'>
-          {view.notes.map((note) => (
+          {view.notes.filter((note) => note !== view.caveat).map((note) => (
             <Box as='li' key={note} mb={1}>
               {note}
             </Box>
           ))}
         </Box>
       )}
+      <TechnicalDetails title={AUDIT_TITLE}>
+        {view.auditorNotes.length > 0 && (
+          <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted' aria-label='Limits of this check, in protocol terms'>
+            {view.auditorNotes.map((note) => (
+              <Box as='li' key={note} mb={1}>
+                {note}
+              </Box>
+            ))}
+          </Box>
+        )}
+        <DetailGrid columns={{ base: 1, sm: 2 }} gap={4}>
+          <DetailRow label='Check'>{CHECKS[report.checkKind]}</DetailRow>
+          <DetailRow label='Trust anchor'>
+            <Text as='span' color={view.selfConsistency ? 'orange.fg' : undefined}>
+              {trustSourceLabel(report.trustSource)}
+            </Text>
+            {report.trustListSha256 && (
+              <Box>
+                <HashDisplay value={report.trustListSha256} copyLabel='Trusted list SHA-256' left={12} right={8} />
+              </Box>
+            )}
+          </DetailRow>
+          {report.state && <DetailRow label='State the check proved'>{report.state.replace(/_/g, ' ')}</DetailRow>}
+          {report.consistency && <DetailRow label='Partial sums'>{CONSISTENCY[report.consistency]}</DetailRow>}
+          {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
+          <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
+          {report.manifestHead && (
+            <DetailRow label='Manifest head'>
+              <HashDisplay value={report.manifestHead} copyLabel='Manifest head' />
+            </DetailRow>
+          )}
+          {report.paramsDigest && (
+            <DetailRow label='Params digest'>
+              <HashDisplay value={report.paramsDigest} copyLabel='Params digest' />
+            </DetailRow>
+          )}
+        </DetailGrid>
+      </TechnicalDetails>
     </Stack>
   )
 }

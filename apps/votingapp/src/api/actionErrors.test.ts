@@ -7,7 +7,7 @@ const refused = (hubCode: string) =>
 
 describe('actionErrorText', () => {
   it('names the common failures', () => {
-    expect(actionErrorText(new TrustAnchorError('missing', 'no list'))).toMatch(/trusted-wardens list/)
+    expect(actionErrorText(new TrustAnchorError('missing', 'no list'))).toMatch(/list of trusted wardens/)
     expect(actionErrorText(new HubNetworkError('/v1/elections', false))).toMatch(/cors-write-origin/)
     expect(actionErrorText(refused('Unauthorized'))).toMatch(/organizer allowlist/)
   })
@@ -20,6 +20,6 @@ describe('actionErrorText', () => {
   it('says where the keys are when an election’s creation is uncertain', () => {
     const fields = { electionId: 'ab'.repeat(32), paramsHex: '00', cause: new HubNetworkError('/v1/elections', true) }
     expect(actionErrorText(new ElectionSubmissionError({ ...fields, outcome: 'unknown' }))).toMatch(/keys are kept/)
-    expect(actionErrorText(new ElectionSubmissionError({ ...fields, outcome: 'not_submitted' }))).toMatch(/hub did not answer/)
+    expect(actionErrorText(new ElectionSubmissionError({ ...fields, outcome: 'not_submitted' }))).toMatch(/voting service did not answer/)
   })
 })

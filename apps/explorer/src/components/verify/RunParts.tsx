@@ -1,24 +1,37 @@
 import { Box, Button, Clipboard, Collapsible, Flex, IconButton, Progress, Text } from '@chakra-ui/react'
 import { useState } from 'react'
-import { bytes, count, Notice, TrustListEditor, TrustSummary } from '@vocdoni/wardens-ui'
+import { bytes, count, Notice, plural, Term, TrustListEditor, TrustSummary, useHub } from '@vocdoni/wardens-ui'
+import { TechnicalDetails } from '~components/shared/TechnicalDetails'
 import type { VerificationPlan, VerificationProgress } from '~types/api'
 
-/** The trust anchor of the next run, shown before it starts, with the editor one click away. */
+/**
+ * The trust anchor of the next run, shown before it starts: in a sentence, with the list's source
+ * and fingerprint for auditors and the editor one click away.
+ */
 export const TrustBlock = () => {
   const [open, setOpen] = useState(false)
+  const { resolved } = useHub().trust
   return (
-    <Box border='1px solid' borderColor='border' borderRadius='md' p={3}>
+    <Box border='1px solid' borderColor='border' borderRadius='md' p={3} data-testid='trust-block'>
       <Collapsible.Root open={open} onOpenChange={(e) => setOpen(e.open)} lazyMount unmountOnExit>
         <Flex justify='space-between' align='flex-start' gap={3}>
           <Box minW={0}>
             <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
-              Trust anchor
+              Who this check trusts
             </Text>
-            {!open && <TrustSummary />}
+            {!open && resolved.status === 'ready' && (
+              <Text fontSize='sm' data-testid='trust-plain'>
+                A check believes only the {plural(resolved.wardens, 'warden')}{' '}
+                {resolved.source === 'user' ? 'you listed' : 'named by whoever runs this site'}: what they signed counts,
+                whatever the server that collects the ballots says. Those wardens are the{' '}
+                <Term id='trusted-wardens'>trusted wardens list</Term>.
+              </Text>
+            )}
+            {!open && resolved.status !== 'ready' && <TrustSummary />}
           </Box>
           <Collapsible.Trigger asChild>
             <Button size='xs' variant='outline' flexShrink={0}>
-              {open ? 'Done' : 'Change'}
+              {open ? 'Done' : 'Change the list'}
             </Button>
           </Collapsible.Trigger>
         </Flex>
@@ -28,14 +41,20 @@ export const TrustBlock = () => {
           </Box>
         </Collapsible.Content>
       </Collapsible.Root>
+      {/* Not lazy: the fingerprint stays in the page for whoever looks for it. */}
+      {!open && resolved.status === 'ready' && (
+        <TechnicalDetails title='For auditors: where the list comes from, and its fingerprint'>
+          <TrustSummary />
+        </TechnicalDetails>
+      )}
     </Box>
   )
 }
 
 // The bar starts again in the second pass, so the phase is named with it.
 const PHASES: Record<VerificationProgress['phase'], string> = {
-  batches: 'Checking batches',
-  revisit: 'Revisiting batches',
+  batches: 'Checking the log',
+  revisit: 'Going through the log again',
 }
 
 /** Progress of a running check, with the way out. */
@@ -48,7 +67,7 @@ export const RunProgress = ({ progress, onCancel }: { progress: VerificationProg
       <Flex justify='space-between' align='center' gap={3} mb={2}>
         <Text fontSize='sm'>
           {progress
-            ? `${PHASES[progress.phase]} · Batch ${count(done)} of ${count(total)}${
+            ? `${PHASES[progress.phase]} · group ${count(done)} of ${count(total)}${
                 progress.proofsChecked > 0 ? ` · ${count(progress.proofsChecked)} ballot proofs checked` : ''
               }`
             : 'Starting the verifier…'}
@@ -73,7 +92,7 @@ export const RunProgress = ({ progress, onCancel }: { progress: VerificationProg
 export const PlanNote = ({ plan }: { plan: VerificationPlan }) =>
   plan.allowed ? (
     <Text fontSize='sm' color='fg.muted' data-testid='verification-plan'>
-      {count(plan.ballotCount)} ballots in {count(plan.batchCount)} batches
+      The check reads {plural(plan.ballotCount, 'sealed ballot')}
       {plan.estimatedBytes !== null ? `, about ${bytes(plan.estimatedBytes)} to download` : ''}.
     </Text>
   ) : (

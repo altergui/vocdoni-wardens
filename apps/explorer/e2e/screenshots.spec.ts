@@ -4,12 +4,13 @@
  */
 import { test, type Page } from '@playwright/test'
 import path from 'node:path'
-import { MOCK_HUBS, mockElection, mockReceipt, mockTrustedList, pkgDigestAt } from '../src/mocks/fixtures'
+import { MOCK_HUBS, mockElection, mockReceipt, mockReceiptCode, mockTrustedList, pkgDigestAt } from '../src/mocks/fixtures'
 
 const DIR = process.env.SCREENSHOT_DIR ?? path.join('test-results', 'screens')
 const [stock, verified] = MOCK_HUBS
 const stockMain = mockElection(stock, 'main')
 const verifiedMain = mockElection(verified, 'main')
+const board = mockElection(stock, 'board')
 
 const VIEWPORTS = { desktop: { width: 1440, height: 900 }, mobile: { width: 390, height: 844 } }
 
@@ -53,26 +54,26 @@ const SHOTS: Shot[] = [
     name: 'election-verified-verdict',
     hub: verified,
     path: `/elections/${verifiedMain.electionId}`,
-    act: (page) => verify(page, /Verify this election/),
+    act: (page) => verify(page, /Verify this election|Verify again/),
   },
   {
     name: 'election-self-consistency',
     hub: stock,
     path: `/elections/${stockMain.electionId}`,
     list: false,
-    act: (page) => verify(page, /self-consistency/),
+    act: (page) => verify(page, /Run a self-consistency check/),
   },
   {
     name: 'election-refuted',
     hub: stock,
     path: `/elections/${mockElection(stock, 'tampered').electionId}`,
-    act: (page) => verify(page, /Verify this election/),
+    act: (page) => verify(page, /Verify this election|Verify again/),
   },
   {
     name: 'election-failed-verified',
     hub: stock,
     path: `/elections/${mockElection(stock, 'inconsistent').electionId}`,
-    act: (page) => verify(page, /Verify this election/),
+    act: (page) => verify(page, /Verify this election|Verify again/),
   },
   { name: 'election-too-large', hub: stock, path: `/elections/${mockElection(stock, 'huge').electionId}` },
   { name: 'election-open', hub: verified, path: `/elections/${mockElection(verified, 'open').electionId}` },
@@ -83,13 +84,24 @@ const SHOTS: Shot[] = [
     hub: verified,
     path: '/verify',
     act: async (page) => {
-      await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(verifiedMain, [2, 1]), null, 2))
-      await page.getByRole('button', { name: 'Use this receipt' }).click()
+      await page.getByLabel('Verification code or receipt').fill(JSON.stringify(mockReceipt(verifiedMain, [2, 1]), null, 2))
+      await page.getByRole('button', { name: 'Check this code' }).click()
       await page.getByRole('button', { name: 'Run the light check' }).click()
       await page.getByTestId('verification-report').waitFor()
     },
   },
-  { name: 'wardens', hub: verified, path: '/wardens' },
+  { name: 'verify-code', hub: verified, path: `/verify#${mockReceiptCode(verifiedMain, [2, 1])}` },
+  { name: 'wardens', hub: stock, path: '/wardens' },
+  { name: 'warden', hub: stock, path: `/wardens/${stock.wardens[0].wardenId}` },
+  { name: 'how-it-works', hub: stock, path: '/how-it-works' },
+  { name: 'election-questions', hub: stock, path: `/elections/${board.electionId}` },
+  { name: 'election-questions-checked', hub: stock, path: `/elections/${board.electionId}`, act: (page) => verify(page, /Verify this election|Verify again/) },
+  { name: 'election-participation', hub: stock, path: `/elections/${board.electionId}?tab=participation` },
+  { name: 'election-committee', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=committee` },
+  { name: 'election-log', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=log` },
+  { name: 'election-technical', hub: verified, path: `/elections/${verifiedMain.electionId}?tab=technical` },
+  { name: 'election-broken-totals', hub: stock, path: `/elections/${mockElection(stock, 'broken-totals').electionId}` },
+  { name: 'election-description-mismatch', hub: stock, path: `/elections/${mockElection(stock, 'forged-description').electionId}` },
   { name: 'search', hub: stock, path: `/search?q=${stockMain.electionId}` },
   { name: 'not-found', hub: stock, path: '/nowhere' },
   {

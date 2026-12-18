@@ -1,10 +1,10 @@
 import { ChakraProvider } from '@chakra-ui/react'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { FieldTally } from '~api/hooks'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '@vocdoni/wardens-ui'
-import type { BallotPolicy, VerificationReport } from '~types/api'
+import type { VerificationReport } from '~types/api'
+import { REPLACED_ADVICE, REPLACED_NEXT, REPLACED_ORGANIZER } from '~verify/journey'
 import { NOT_COUNTED_LABEL, RECEIPT_MISMATCH_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
@@ -32,85 +32,41 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   ...over,
 })
 
-const POLICY: BallotPolicy = {
-  electionId: 'e1'.repeat(32),
-  paramsDigest: 'p1'.repeat(32),
-  sha256: 's1'.repeat(32),
-  policyDigest: 'd1'.repeat(32),
-  rulesDigest: 'r1'.repeat(32),
-  maxWeight: 4n,
-  mode: {
-    numFields: 3,
-    minValue: 0n,
-    maxValue: 3n,
-    uniqueValues: false,
-    costExponent: 1,
-    maxValueSum: 6n,
-    minValueSum: 0n,
-    costFromWeight: false,
-    weighted: true,
-  },
-  packing: { bits: 20, slots: 2, lanes: 2 },
-}
-
-const tallyOf = (label: string) =>
-  within(screen.getByLabelText(label))
-    .getAllByTestId('tally-value')
-    .map((v) => v.dataset.value)
-
-const show = (r: VerificationReport, hubTally?: string[] | null, fields: FieldTally = { status: 'plain' }) => {
+const show = (r: VerificationReport, matchesPublished?: boolean) => {
   render(
     <ChakraProvider value={system}>
-      <ReportView report={r} hubTally={hubTally} fields={fields} />
+      <ReportView report={r} matchesPublished={matchesPublished} />
     </ChakraProvider>
   )
   return screen.getByTestId('verdict-badge')
 }
 
 describe('report presentation', () => {
-  it('verified: green badge and the tally the check computed, exact', () => {
-    const badge = show(report(), [BIG, '3'])
-    expect(badge.textContent).toBe('Verified')
+  it('verified: a green badge that says what was verified, and never a tally of its own', () => {
+    const badge = show(report(), true)
+    expect(badge.textContent).toBe('The count is correct')
     expect(badge.dataset.tone).toBe('green')
-    const values = screen.getAllByTestId('tally-value')
-    expect(values.map((v) => v.dataset.value)).toEqual([BIG, '3'])
-    expect(values[0].textContent).toBe('76,861,433,640,456,465')
-    expect(screen.queryByText(/differs from the tally the hub reports/)).toBeNull()
+    expect(screen.queryByTestId('tally-value')).toBeNull()
+    expect(screen.queryByText(BIG)).toBeNull()
+    expect(screen.getByTestId('check-match').dataset.match).toBe('true')
+    expect(screen.getByTestId('check-match').textContent).toContain('matches the published results')
   })
 
-  it('verified: flags a hub tally that differs from the check', () => {
-    show(report(), ['76861433640456464', '3'])
-    expect(screen.getByText(/differs from the tally the hub reports/)).toBeTruthy()
+  it('verified: says when the check differs from the published results', () => {
+    show(report(), false)
+    expect(screen.getByTestId('check-match').dataset.match).toBe('false')
+    expect(screen.getByTestId('check-match').textContent).toMatch(/differs from the published results/)
+    expect(screen.queryByText(/matches the published results/)).toBeNull()
   })
 
-  it('verified election: the decoded fields are the tally, the packed lanes a detail', () => {
-    const decoded: FieldTally = { status: 'decoded', fields: ['9', '7', '4'], policy: POLICY, authenticated: true }
-    show(report(), [BIG, '3'], decoded)
-    expect(tallyOf('Tally computed by the check')).toEqual(['9', '7', '4'])
-    expect(screen.getByLabelText('Tally computed by the check').dataset.tallyUnit).toBe('field')
-    // The lanes are still there, named as lanes, and still what is compared with the hub's.
-    expect(tallyOf('Packed lanes computed by the check')).toEqual([BIG, '3'])
-    expect(within(screen.getByLabelText('Packed lanes computed by the check')).getByText('Lane 0')).toBeTruthy()
-    expect(screen.getByTestId('tally-decoded').dataset.authenticated).toBe('true')
-    expect(screen.getByText(/policy bound to the parameters this check authenticated/)).toBeTruthy()
-    expect(screen.queryByText(/differs from the tally the hub reports/)).toBeNull()
+  it('a check that is not about published totals says nothing about a match', () => {
+    show(report())
+    expect(screen.queryByTestId('check-match')).toBeNull()
+    cleanup()
+    show(report({ verdict: 'refuted', error: 'x' }), true)
+    expect(screen.queryByTestId('check-match')).toBeNull()
   })
 
-  it('verified election: a tally that cannot be decoded is shown as lanes and says so', () => {
-    show(report(), [BIG, '3'], { status: 'unavailable', reason: 'this hub serves no ballot policy for the election' })
-    expect(screen.queryByLabelText('Tally computed by the check')).toBeNull()
-    expect(tallyOf('Packed lanes computed by the check')).toEqual([BIG, '3'])
-    expect(screen.getByText('Shown as packed lanes, not ballot fields')).toBeTruthy()
-    expect(screen.getByText(/this hub serves no ballot policy/)).toBeTruthy()
-    expect(screen.queryByText('Field 0')).toBeNull()
-  })
-
-  it('verified election: a self-consistency run does not call its decoded fields authenticated', () => {
-    const decoded: FieldTally = { status: 'decoded', fields: ['9', '7', '4'], policy: POLICY, authenticated: true }
-    show(report({ trustSource: 'hub', trustListSha256: null }), undefined, decoded)
-    expect(screen.getByText(/policy of the parameters this check read from the hub/)).toBeTruthy()
-    expect(screen.queryByText(/this check authenticated/)).toBeNull()
-  })
 
   it('verified with a proven failure reads "verified: the election failed" and shows no tally', () => {
     const badge = show(report({ state: 'failed_inconsistent', tally: null }))
@@ -128,7 +84,6 @@ describe('report presentation', () => {
     expect(badge.textContent?.toLowerCase()).not.toContain('verified')
     expect(badge.dataset.tone).toBe('orange')
     expect(badge.dataset.selfConsistency).toBe('true')
-    expect(screen.getByText(/not independently verified/)).toBeTruthy()
 
     const failed = presentReport(report({ trustSource: 'hub', state: 'failed_inconsistent', tally: null }))
     expect(failed.label).toBe(SELF_CONSISTENCY_LABEL)
@@ -158,17 +113,27 @@ describe('report presentation', () => {
 
   it('states the weaker guarantees of each kind of pass, from the authenticated params', () => {
     const notes = (r: VerificationReport) => presentReport(r).notes.join(' ')
-    const stock = /Stock election: ballot validity and exclusions have weaker guarantees/
-    expect(notes(report({ verifiedElection: false }))).toMatch(stock)
+    const audit = (r: VerificationReport) => presentReport(r).auditorNotes.join(' ')
+    // Plain words first; the protocol's own terms are kept for the auditors' disclosure.
+    expect(notes(report({ verifiedElection: false }))).toMatch(/Not covered: whether each ballot followed the ballot rules/)
+    expect(notes(report({ verifiedElection: false }))).not.toMatch(/SPEC|well formed|custody/)
+    expect(audit(report({ verifiedElection: false }))).toMatch(/Stock election: ballot validity and exclusions have weaker guarantees/)
     expect(notes(report())).toMatch(/ballot validity rests on the wardens/)
     expect(notes(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true }))).toMatch(/proof was re-checked/)
-    expect(notes(report({ checkKind: 'light' }))).toMatch(/fewer than r dishonest wardens.*cannot tell why/)
+    expect(notes(report({ checkKind: 'light' }))).toMatch(/cannot tell why/)
+    expect(audit(report({ checkKind: 'light' }))).toMatch(/fewer than r dishonest wardens/)
     for (const r of [report(), report({ checkKind: 'light' }), report({ trustSource: 'hub' })]) {
-      expect(notes(r)).toMatch(/does not show that every election is listed here, or that every submitted ballot was admitted/)
+      expect(notes(r)).toMatch(/It cannot show that the hub lists every election, or that it logged every ballot sent to it/)
+      expect(audit(r)).toMatch(/does not show that every election is listed here, or that every submitted ballot was admitted/)
     }
     expect(notes(report({ trustSource: 'hub' }))).toMatch(/A hub that lies about its wardens passes this check/)
     // Without authenticated params no stock-or-verified caveat is guessed.
-    expect(notes(report({ verifiedElection: null }))).not.toMatch(/Stock election|rests on the wardens/)
+    expect(notes(report({ verifiedElection: null })) + audit(report({ verifiedElection: null }))).not.toMatch(/stock election|rests on the wardens/i)
+  })
+
+  it('keeps the summary of a pass free of protocol terms', () => {
+    expect(presentReport(report({ verifiedElection: false })).summary).not.toMatch(/custody|certificate|counted set|params/)
+    expect(presentReport(report({ checkKind: 'light' })).summary).not.toMatch(/freeze|params/)
   })
 
   const receipt = (over: Partial<NonNullable<VerificationReport['receipt']>> = {}) => ({
@@ -190,26 +155,50 @@ describe('report presentation', () => {
     show(report({ receipt: receipt() }))
     const fate = screen.getByTestId('receipt-fate')
     expect(fate.dataset.counted).toBe('false')
-    expect(within(fate).getByText('Not counted')).toBeTruthy()
+    // Replaced by the voter's own later ballot: said so, in a neutral tone, with what to do.
+    expect(within(fate).getByText('Replaced by a newer vote from the same voter')).toBeTruthy()
+    expect(fate.dataset.tone).toBe('gray')
     expect(fate.textContent).toContain('the same voter cast a later ballot')
+    expect(within(fate).getByTestId('replaced-advice').textContent).toBe(REPLACED_ADVICE)
   })
 
-  it('a light check that proves a receipt not counted is never a green "Verified"', () => {
+  it('a replaced ballot is said before the verdict, which is labelled as the election’s', () => {
+    const badge = show(report({ receipt: receipt(), verifiedElection: false }))
+    const fate = screen.getByTestId('receipt-fate')
+    expect(fate.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getByTestId('verdict-scope').textContent).toBe('The election as a whole')
+    expect(within(fate).getByTestId('replaced-next').textContent).toBe(REPLACED_NEXT)
+    // The one thing to do comes last, and only for a voter who did not vote again.
+    expect(fate.lastElementChild?.previousElementSibling?.textContent).toBe(REPLACED_ORGANIZER)
+    // The limit of a stock pass sits with the verdict, once, not in the small print under it.
+    expect(screen.getByTestId('verdict-caveat').textContent).toMatch(/^Not covered: whether each ballot followed the ballot rules/)
+    expect(screen.getByLabelText('What this check covers').textContent).not.toMatch(/Not covered/)
+  })
+
+  it('an excluded ballot stays a red "Not counted", with no revote advice', () => {
+    show(report({ receipt: receipt({ finalForVoter: true, excluded: true }) }))
+    const fate = screen.getByTestId('receipt-fate')
+    expect(within(fate).getByText('Not counted')).toBeTruthy()
+    expect(fate.dataset.tone).toBe('red')
+    expect(within(fate).queryByTestId('replaced-advice')).toBeNull()
+  })
+
+  it('a light check that proves a receipt not counted is never a green pass', () => {
     const light = receipt({ logged: null, finalForVoter: null, excluded: null })
     const badge = show(report({ checkKind: 'light', receipt: light }))
     expect(badge.textContent).toBe(NOT_COUNTED_LABEL)
-    expect(badge.textContent).toBe('Checked: not in the counted set')
+    expect(badge.textContent).toBe('Checked: this ballot is not counted')
     expect(badge.dataset.tone).toBe('orange')
     expect(screen.getByTestId('receipt-fate').textContent).toContain('The light check cannot tell why')
     const counted = presentReport(report({ checkKind: 'light', receipt: { ...light, counted: true } }))
-    expect([counted.label, counted.tone]).toEqual(['Verified', 'green'])
+    expect([counted.label, counted.tone]).toEqual(['The signed list of counted ballots is genuine', 'green'])
   })
 
   it('a receipt never logged is explained by its absence alone', () => {
     // Even with false, not null, in the fields an unlogged package cannot have.
     show(report({ receipt: receipt({ logged: false, batchNo: null, position: null, finalForVoter: false, excluded: true }) }))
     const fate = screen.getByTestId('receipt-fate')
-    expect(fate.textContent).toContain('It is not in the counted set: it is not in the election’s log.')
+    expect(fate.textContent).toContain('It is not one of the counted ballots: it is not in the election’s log.')
     expect(fate.textContent).not.toContain('later ballot')
     expect(fate.textContent).not.toContain('excluded')
   })

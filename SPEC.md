@@ -26,6 +26,8 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [4.2 Hashing and domain separation](#42-hashing-and-domain-separation)
   - [4.3 Ballot package](#43-ballot-package)
   - [4.4 Election params and organizer requests](#44-election-params-and-organizer-requests)
+  - [4.5 Election metadata](#45-election-metadata)
+  - [4.6 Verification code](#46-verification-code)
 - [5. Eligibility](#5-eligibility)
   - [5.1 Census and CSP modes](#51-census-and-csp-modes)
   - [5.2 Eligibility check](#52-eligibility-check)
@@ -69,6 +71,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [12.4 Conditions](#124-conditions)
   - [12.5 CSP caveats](#125-csp-caveats)
   - [12.6 Test vectors](#126-test-vectors)
+  - [12.7 Gate](#127-gate)
 - [13. Operation](#13-operation)
   - [13.1 Registry and trusted list](#131-registry-and-trusted-list)
   - [13.2 Signals, timeouts and versions](#132-signals-timeouts-and-versions)
@@ -155,8 +158,8 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-cli` | `wardens-cli verify election` and `verify receipt`, the native verifier ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)). |
 | `packages/wardens-sdk-js` | `@vocdoni/wardens-sdk`, the TypeScript SDK ([TypeScript SDK](#typescript-sdk)). |
 | `packages/wardens-ui` | `@vocdoni/wardens-ui`, what both web apps share: the theme, the layout and common components, the hub selection and the trusted-list handling. |
-| `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts in the browser. |
-| `apps/votingapp` | A demo voting app for a test network: it creates stock elections with throwaway organizer and voter keys kept in the browser, casts ballots, closes voting and shows the hub's tally. |
+| `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts, by verification code or receipt file, in the browser. |
+| `apps/votingapp` | A demo voting app for a test network: a described vote (title, description, questions of type single, multiple or ranked) with three access modes (personal links, e-mail invitations through the gate, an open link with a robot check and a CSP credential). It creates stock elections with throwaway organizer and voter keys kept in the browser, lets voters cast and change ballots, shows each a verification code and checks the finished result by itself. |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). Proofs are byte-identical with and without it. |
@@ -542,11 +545,12 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 16 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`) |
+| `HUB_SCHEMA_VERSION` | 17 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times |
 | `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
-directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
+directory, except that the hub migrates a version 16 file to 17
+([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ### 4.2 Hashing and domain separation
 
@@ -573,9 +577,9 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list) |
 | Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential` |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
 ### 4.3 Ballot package
@@ -636,6 +640,11 @@ These encodings are little endian; `var(x)` is a u32 length followed by `x`.
 - The organizer signs `canonical(params)` under `organizer-request/create`, `election_id ||
   u64(issued_at)` under `organizer-request/close-at` and `election_id || u64(tally_deadline)` under
   `organizer-request/extend` (unix seconds), all with its ML-DSA-65 key.
+- An organizer asks a mail gate ([Gate](#127-gate)) to send invitations by signing
+  `election_id || H("gate-invitations", u32(n) || var(email_1) || seed_1 || ... || var(email_n)
+  || seed_n)` under `gate/invitations`, in request order, each address ASCII-trimmed and
+  ASCII-lowercased and each `seed` the 32-byte voter key seed its link carries
+  (`wardens_sdk::gate`).
 
 `ElectionParams::validate` refuses: a version other than 5; ν outside `1..=16`; θ outside `1..=ν`,
 or θ = 1 without `FLAG_ALLOW_THETA_ONE`; q outside `θ..=ν`; `nf` outside `1..=64`; unknown flags;
@@ -644,6 +653,67 @@ above `MAX_ELECTION_DURATION` (366 days) or `end` above `2^63 − 1`; an organiz
 1,952 bytes; an `election_id` that does not recompute; a committee whose size is not ν, with a
 repeated id, an id outside the caller's trusted list or two members with one key. At creation it
 also refuses `end ≤ now` and `end > now + MAX_ELECTION_DURATION`.
+
+### 4.5 Election metadata
+
+An election may have a description: a UTF-8 JSON document of at most 32 KiB
+(`MAX_METADATA_BYTES`) that the organizer binds to the election id by choosing
+`organizer_nonce = H("election-metadata", document bytes)`. The id hashes the nonce and the
+organizer signs the params, so the id fixes the bytes; the params and the wire are unchanged, and an
+election without a description keeps a random nonce. The hub stores the bytes whose hash is the
+nonce, once ([Explorer API](#135-explorer-api)); a reader recomputes the hash before showing them.
+
+`MetadataV1` (`wardens_sdk::metadata`): `{ v: 1, salt, title, description, questions, access,
+gate? }`, each question `{ title, description, type, options, min?, max?, blank? }`, each option
+`{ title, description }`. `validate_metadata(bytes, params)` accepts a document only if:
+
+- the hash of the bytes is `params.organizer_nonce`, the bytes are UTF-8 and parse as this object
+  with no unknown or repeated key, and `v = 1`;
+- `salt` is 32 lowercase hex characters (16 random bytes, drawn by `build_metadata`, so two
+  elections never share an id);
+- every text is free of C0 and C1 controls and of the bidi controls U+202A-202E and U+2066-2069,
+  descriptions may hold a line feed, and lengths in Unicode scalar values are: title 1..=120,
+  description ≤ 4,000, question title 1..=200, question description ≤ 2,000, option title
+  1..=120, option description ≤ 1,000;
+- 1..=8 questions of 2..=12 options; `type` is `single`, `multiple` or `ranked`; `min` and `max`
+  only on `multiple`, with `1 ≤ min ≤ max ≤ options` (defaults 1 and all); no `blank` on
+  `ranked`;
+- `access` is `links`, `email` or `open`; `gate` is present exactly when `access = open`, an
+  `http` or `https` URL of at most 256 bytes without credentials, query or fragment (a page
+  served over https only uses an https gate); `open` goes with CSP eligibility and the others with a census;
+- the layout below gives `params.num_fields` fields and `params.max_value`.
+
+A document that fails is treated as absent: readers show `Field i` and say the description does
+not match the election, never its labels.
+
+Layout: questions in order, one field per option, the blank option (`blank: true`) last in its
+question. `single` and `multiple` fields take 0 or 1; a `ranked` question of `n` options gives
+`n − 1` points to the first choice down to 0, every option ranked once. So `num_fields = Σ
+options` (blank included, at most 64) and `max_value` is 1, or the largest `n − 1` of a ranked
+question. A ballot is one list of option indices per question: `single` exactly one (the blank
+option is index `n`), `multiple` `min..=max` distinct options or the blank option alone, `ranked`
+every option once, best first.
+
+Reading a stock tally (`decode_tally`) with `C` counted ballots of weight 1: per question, every
+value is at most `C` (`C·(n − 1)` for ranked) and the sum is `C` (single), `C·n(n − 1)/2`
+(ranked), or within `C·min..=C·max` (multiple; `C..=C·max` with a blank option). A question that
+fails is marked inconsistent and shown as raw numbers. A share is `value / Σ` (single) or `value
+/ C` (multiple), none for ranked questions (points), for a question that sums to 0 or for an
+inconsistent one. In a stock election only the voter's app applies these rules
+([What a verified election still trusts](#73-what-a-verified-election-still-trusts)): a passing
+sum check proves nothing, since one modified client can move any option by any amount mod p while
+keeping the sums.
+
+### 4.6 Verification code
+
+A ballot's verification code is `base64url_nopad(0x01 || election_id || pkgDigest ||
+params_digest)`: 97 bytes in 130 characters, short enough for a link fragment
+(`wardens_sdk::ReceiptCode`). A decoder trims surrounding ASCII whitespace and accepts exactly 130
+characters of the URL-safe alphabet, zero trailing bits and version `0x01`. A code is resolved to
+a receipt before any check: the reader fetches the election's params, refuses the code
+(`receipt_params_mismatch`, an incomplete check, never a refutation: the code is unsigned) unless
+`H("params", canonical(params)) = params_digest`, and then runs the receipt check pinned to those
+params, as with a receipt that carries them.
 
 ## 5. Eligibility
 
@@ -1936,7 +2006,8 @@ credential that binds the person's voter key and weight. It serves both
 [eligibility modes](#51-census-and-csp-modes): the organizer can build a census from the
 credentials it issued (one `(voter_id, weight)` entry each), or create a CSP-mode election whose
 params carry the CSP key, so voters get credentials while the election runs and each ballot carries
-its own. It is a library, not a service: you wrap it in your own HTTP layer.
+its own. It is a library, not a service: you wrap it in your own HTTP layer, as
+[`wardens-gate`](#127-gate) does for the voting app.
 
 ### 12.1 Credential format
 
@@ -2072,6 +2143,68 @@ impl Condition for Token {
 Test vectors for other-language verifiers are in `crates/csp/tests/vectors/credential_v2.json`,
 with a credential signed over a hash of the tuple that every verifier must refuse.
 
+### 12.7 Gate
+
+`wardens-gate` is a small service for the voting app, built on the `csp` library: it mails
+invitation links for elections whose description says `access: email`, and issues CSP
+credentials behind a proof-of-work challenge for `access: open`. It serves one hub (`--hub`),
+reaches it over HTTP only and trusts it only as far as the checks below allow. Its routes answer
+JSON; a refusal is `{error, message, retryAfter?}` with `Retry-After` where it applies, and CORS
+is open to the `--cors-origin` origins only.
+
+- `GET /config`: the hub (`--public-hub` if given, the URL browsers reach it by; else `--hub`), the CSP public key, whether mail is on, the caps. `GET /health`.
+- `GET /challenge`: an ALTCHA challenge (`SHA-256(salt || number) = challenge`, the salt is
+  `<32 hex>?expires=<unix seconds>&`; a salt of any other shape is refused, so no digit of the
+  number can pass as part of the expiry; 5 minutes, `signature = HMAC-SHA-256(key, challenge)`, `number` up to
+  `--challenge-max-number`, 50,000 by default). A solution is checked, then consumed by inserting
+  its challenge in the store before any check that costs work; a consumed solution is not given
+  back on a later refusal, and expired rows are pruned.
+- `POST /csp/credential {electionId, voterId, solution}`: the solution; then the election, as
+  the hub serves it, must derive its id from its organizer key and nonce, be `ready` and have CSP
+  eligibility with the gate's key. The credential is `csp::Issuer::issue` with the voter id as
+  the identity and weight 1, over a durable SQLite store, capped at 4 × `maxVoters` bindings per
+  election (the hub caps logged voters at `maxVoters`; this cap only bounds the store). A voter id
+  already bound gets a credential again. A new binding also counts against 60 per client address
+  per hour, in the same transaction; a re-issue does not.
+- `POST /mail/invitations {electionId, solution, invitations: [{email, seed}], signature}`, in
+  order: body size, solution, `1 ≤ n ≤ 50`, the election as above with a census of at most 50
+  (`census_too_large` before any census fetch), the organizer's signature over the invitations
+  ([Election params and organizer requests](#44-election-params-and-organizer-requests)), a
+  description that validates against the params with `access: email`, addresses (one `@`, at most
+  254 bytes, no control or whitespace character, ASCII-trimmed and lowercased) all distinct, and
+  every seed's voter id in the census the hub serves, checked against the census root. Then each
+  invitation, in request order: the per-election (50), per-address (2 per election), per-day (100,
+  UTC) and per-month (1,000) counters are checked and incremented in one transaction, then the
+  mail is sent; a counter is not given back when the provider fails. The answer is HTTP 200 with
+  `{results: [{email, status: sent | limit | failed, error?}]}`.
+
+The gate builds the link itself, `<--vote-url>/vote/<electionId>#<seed hex>`, and accepts no URL
+or free text. The subject is `You are invited to vote`, followed by `: <title>` when the title is quotable, and the
+body is a fixed template that quotes the title only
+when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), also
+says when voting closes (the params' `end`, UTC), and ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
+(`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for
+tests, `--mail-outbox <dir>` (one file per mail, a warning at start); the two exclude each other,
+and with neither `/config.mail` is false and invitations answer `mail_disabled`. Seeds are held
+in memory only; the store keeps a hash (SHA-256 of the lowercased address) of each invited
+address, not the address. The gate never logs a request body, a seed or a link.
+
+Every route but `/health` takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
+at 64 KiB. The client is the socket peer, or with `--client-ip-header <name>` that header's last
+value, and the gate must then be reachable only through the proxy that sets it; an IPv6 client is
+its /64. Every counter is read and written in the transaction that allows the action, so a store
+failure refuses the request (`store_unavailable`). The CSP seed, the HMAC key and the store live
+in `--data-dir`: losing `csp.seed` ends every running open election, whose params pin the old key,
+so it is backed up.
+
+What it leaves open: the challenge slows automation and identifies nobody, so one person can take
+many open-mode credentials from many addresses, and a script can take every one of the
+`maxVoters` places; in e-mail mode the organizer's browser, the gate (in memory) and the mail
+provider (which keeps sent mail) see every voter's key and can cast or replace that voter's
+ballot, though none can read one; and on a hub that creates elections for any organizer, anyone
+can send the template, with a title of their choice, to addresses of their own census up to the
+caps.
+
 ## 13. Operation
 
 ### 13.1 Registry and trusted list
@@ -2096,9 +2229,15 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 16 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. A new hub
-database uses 16 KiB pages. The protocol version (10), the params version (5), the package version
+Both databases carry a schema version (`PRAGMA user_version`: 17 for the hub, 14 for a warden),
+and a binary refuses any other version: a new release starts from a new data directory. The one
+exception is the hub's version 16, which both hub binaries migrate on open, in the transaction
+that reads the version: they add the tables `election_metadata`, `election_events`,
+`election_wardens` and `warden_seen` and the index `log_packages(election_id, cast_at)`, fill
+`election_wardens` from each stored election's params, and set version 17; no existing table
+changes, and a failure leaves the file at 16. A version 16 binary refuses a version 17 file, so
+going back to it needs a copy of the database taken before the upgrade. A new hub database uses
+16 KiB pages. The protocol version (10), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -2201,16 +2340,19 @@ a hub test fails when the two differ and when a route is missing from it.
 | Route | Returns |
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
-| `/elections?page&limit&state&organizer` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed` |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, and the quarantined, excluded and complaint counts |
+| `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, and the `timeline` |
+| `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
+| `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
 | `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof |
-| `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, and for a verified election the freeze data |
+| `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
-| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`. Informational; never a trust anchor |
+| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
+| `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
@@ -2229,9 +2371,14 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
   sign, exponent or leading zero): `maxValue`, weights, tallies, sums and policy bounds. Counts
   and sizes are JSON numbers below 2^53. A JSON number would lose precision above 2^53, so a
   client MUST read the strings as integers.
-- The signed `start`, `end` and `castAt` are RFC 3339 UTC strings with second precision. No
-  hub-local timestamp is served: not `created_at`, `committed_at` or any state-change time. The
-  election list is ordered by `created_at`, which is not shown.
+- The signed `start`, `end` and `castAt` are RFC 3339 UTC strings with second precision. The
+  hub's own times are unix milliseconds, unsigned and only as good as the hub's clock: the
+  `timeline` steps (`created`, `closing` and `tallying` from the election row, `ready` and the
+  `finished` or `failed` end from `election_events`, written by the statement that changes the
+  state, so absent for changes made before schema 17) and the warden session times. The election
+  list is ordered by `created_at`. `title` is the hub's reading of a stored description (a plain
+  string of at most 120 characters, else `null`): a reader checks the document against the params
+  before it trusts a label ([Election metadata](#45-election-metadata)).
 - Keys are camelCase.
 - Input is strict. An unknown, repeated or empty parameter, a sign, whitespace, an exponent, an
   overflow, a malformed hex string or a bad `%XX` escape is a 400; nothing is coerced, and `+`
@@ -2249,6 +2396,8 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
 | 4041 | 404 | Batch not found |
 | 4043 | 404 | Page past the last one |
 | 4044 | 404 | No such explorer route |
+| 4045 | 404 | Warden not in the registry |
+| 4046 | 404 | The election has no description |
 | 4050 | 405 | The explorer serves `GET` only |
 | 5000 | 500 | Internal error, without detail; also a response over 1 MiB |
 | 5030 | 503 | Busy; `Retry-After: 1` |
@@ -2276,6 +2425,18 @@ at once and up to 16 wait, each for at most 2 s, then get 503 code 5030 with `Re
 Bodies over 1 MiB are not sent (500, code 5000); a page of 100 items stays far below that. The
 SDK retries a 5030 after its `Retry-After`, never a 5031.
 
+#### Metadata route
+
+`POST /v1/elections/{id}/metadata` stores an election's description; `GET` returns it, and 404
+`NotFound` without one. The body is at most 32 KiB, read from the control budget within 10 s, and
+the hub checks, cheapest first: the id (400 `BadRequest`), that the election exists (404
+`NotFound`), the size (413 `BodyTooLarge`), that `H("election-metadata", body)` is the params'
+`organizer_nonce` (409 `Conflict`, detail `metadata_mismatch`) and that the body is a UTF-8 JSON
+object (400 `BadRequest`); then, in one write transaction, it stores the bytes or compares them
+with the stored ones: the same bytes answer 200 again, other bytes 409 `Conflict` with detail
+`metadata_exists`. There is no other authorization: only the nonce's preimage passes, and the
+organizer signed the nonce. The hub does not apply the document rules; readers do.
+
 #### Policy route
 
 `GET /v1/elections/{id}/policy` is a protocol route, served with the other reads. It returns the
@@ -2296,7 +2457,8 @@ warden WebSocket.
 - `--cors-origin <origin|*>`, repeatable, enables CORS on the read router: methods `GET`, `HEAD`
   and `OPTIONS`, no credentials, `Retry-After` exposed, a preflight cached for 600 s. Error
   responses carry the headers too.
-- `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`: methods
+- `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`, the
+  metadata upload included: methods
   `POST` and `OPTIONS`, header `content-type`. The WebSocket upgrade never carries CORS headers.
 - Each value is `*` alone or a bare `http(s)://host[:port]` with no path and no trailing `/`.
   Anything else, or `*` mixed with an origin, makes the hub refuse to start. Without a flag the
@@ -2315,11 +2477,12 @@ the browser verifier (`wardens-sdk-wasm`):
 
 ```text
 wardens-cli verify election --hub URL --trusted FILE --election ID [--proofs]
-wardens-cli verify receipt  --hub URL --trusted FILE --receipt FILE
+wardens-cli verify receipt  --hub URL --trusted FILE (--receipt FILE | --code CODE)
 ```
 
 `--trusted` is the trusted list of [Registry and trusted list](#131-registry-and-trusted-list).
-The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`. The report goes to stdout as JSON,
+The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`; `--code` takes a
+[verification code](#46-verification-code), resolved against the hub's params first. The report goes to stdout as JSON,
 the same `Report` the SDKs return. The exit code is 0 for `verified` (for a receipt: verified and
 counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything
 else, so a script can tell a bad hub from a failed run and a counted ballot from one that is not.
@@ -2331,19 +2494,25 @@ credentials: the SDKs do that.
 
 The `docker/` directory holds the images and compose files of a test network:
 
-- `wardens.Dockerfile` builds every Rust binary (hub, warden, their verified forms and
-  `wardens-cli`), checks them with `scripts/no-test-hooks.sh` and runs them as user 10001.
+- `wardens.Dockerfile` builds every Rust binary (hub, warden, their verified forms,
+  `wardens-cli` and `wardens-gate`), checks them with `scripts/no-test-hooks.sh` and runs them as
+  user 10001.
 - `webapp.Dockerfile` builds one web app, the explorer or the demo voting app (build argument
   `APP`), and serves it with nginx; the hub URL and preset hubs come from environment variables at
   start (`EXPLORER_*` or `VOTINGAPP_*`), and the voting app also takes the explorer's URL, for its
   links.
-- `e2e.Dockerfile` holds the SDK's end-to-end suite and the explorer's Playwright suite, which
-  `docker/e2e.sh` runs against the test network.
+- `e2e.Dockerfile` holds the SDK's end-to-end suite and the Playwright suites of the explorer and
+  the voting app, which `docker/e2e.sh` runs against the test network in this order: the SDK suite,
+  the explorer suite, the gate's SDK suite (an election in each access mode through the gate's
+  outbox), the voting app suite (each access mode in a browser, with an axe-core check of every
+  page) and the explorer's `described` project on the elections that suite made. The Playwright
+  steps are strict: a skipped test fails the run.
 - `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against
   an existing hub, and `compose.testnet.yml` a whole network of throwaway keys: a stock hub on
-  8700 and a verified hub on 8701, three wardens each, the explorer on 8080 and the voting app on
-  8090. `STOCK_HUB_PORT`, `VERIFIED_HUB_PORT`, `EXPLORER_PORT` and `VOTINGAPP_PORT` change the
-  host ports, and `PUBLIC_HOST` the address a browser on another machine uses.
+  8700 and a verified hub on 8701, three wardens each, the explorer on 8080, the voting app on
+  8090 and the stock hub's [gate](#127-gate) on 8095, which writes its mail to an outbox volume.
+  `STOCK_HUB_PORT`, `VERIFIED_HUB_PORT`, `EXPLORER_PORT`, `VOTINGAPP_PORT` and `GATE_PORT` change
+  the host ports, and `PUBLIC_HOST` the address a browser on another machine uses.
 
 The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
@@ -3067,6 +3236,11 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
   followed by its receipt but is not retried with a new signature.
 - Writes from a page need `--cors-write-origin` on the hub; a page that reads needs
   `--cors-origin` ([CORS](#cors)).
+- A stored election description is returned by `api.elections.metadata` only after WASM binds it
+  to the election id and its params ([Election metadata](#45-election-metadata)); a mismatch is an
+  error, never a label. A verification code is resolved against the digest of the params the hub
+  serves before any receipt check ([Verification code](#46-verification-code)). The gate client
+  solves the gate's proof-of-work challenge with WebCrypto, which proves nothing about the voter.
 
 ## 16. Building a voting protocol on it
 

@@ -89,8 +89,11 @@ const CALLS: Record<string, Call> = {
   waitForReady: sdk => sdk.waitForReady(ID, WAIT),
   'organizer.closeElection': sdk => sdk.organizer.closeElection(ID),
   closeElection: sdk => sdk.closeElection(ID),
+  'organizer.uploadMetadata': sdk => sdk.organizer.uploadMetadata(ID, new Uint8Array([1])),
   'organizer.extendTallyDeadline': sdk => sdk.organizer.extendTallyDeadline(ID, NOW + 3600),
   'organizer.watchElection': sdk => first(sdk.organizer.watchElection(ID, WAIT)),
+  'organizer.signGateInvitations': sdk =>
+    sdk.organizer.signGateInvitations(ID, [{ email: 'a@example.org', seed: '11'.repeat(32) }]),
   'organizer.waitForResult': sdk => sdk.organizer.waitForResult(ID, WAIT),
   waitForResult: sdk => sdk.waitForResult(ID, WAIT),
   'waitForResult verify': sdk => sdk.waitForResult(ID, { ...WAIT, verify: true }),
@@ -209,6 +212,12 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
       'InvalidInputError:not_organizer',
       'InvalidInputError:not_organizer',
     ],
+    'organizer.uploadMetadata': [
+      'InvalidInputError:not_organizer',
+      'not_initialized',
+      'InvalidInputError:not_organizer',
+      'InvalidInputError:not_organizer',
+    ],
     'organizer.extendTallyDeadline': [
       'InvalidInputError:not_organizer',
       'not_initialized',
@@ -216,6 +225,8 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
       'InvalidInputError:not_organizer',
     ],
     'organizer.watchElection': ['ok', 'not_initialized', 'ok', 'ok'],
+    // Signs only: nothing is sent, and no list is needed.
+    'organizer.signGateInvitations': ['ok', 'not_initialized', 'ok', 'ok'],
     'organizer.waitForResult': [
       'result:hub',
       'not_initialized',
@@ -273,8 +284,10 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
         watchElection: true,
         waitForReady: true,
         closeElection: true,
+        uploadMetadata: true,
         extendTallyDeadline: true,
         waitForResult: true,
+        signGateInvitations: true,
       } satisfies Record<keyof OrganizerService, true>,
       voter: {
         getVoterId: true,
