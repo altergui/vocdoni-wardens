@@ -5,8 +5,8 @@ use std::time::Duration;
 use wardens_hub::HubTimeouts;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
-use wardens_protocol::wire::ErrorCode;
-use wardens_sdk::SdkError;
+use wardens_protocol::wire::{QueueBlock, SubmitOutcome};
+use wardens_sdk::RetryPolicy;
 
 use crate::harness::*;
 
@@ -53,6 +53,8 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -139,6 +141,8 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -200,6 +204,8 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
+                offer_backoff: Duration::from_millis(500),
+                offer_backoff_max: Duration::from_secs(5),
             },
         ),
     )
@@ -216,10 +222,27 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
     c.kill_warden(2).await;
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[2, 3]).await;
-    match c.try_submit(&e, ballots[5..].to_vec()).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
-        other => panic!("expected InsufficientCustody, got {other:?}"),
-    }
+    // Below q connected the hub keeps the ballots queued and offers nothing (SPEC.md "Ingest
+    // queue").
+    let seq = c.sequencer();
+    let out = seq.enqueue(&e.keys, ballots[5..].to_vec(), RetryPolicy::default());
+    assert!(
+        out.await
+            .unwrap()
+            .iter()
+            .all(|o| matches!(o, SubmitOutcome::Queued { .. }))
+    );
+    let client = c.client();
+    let q = wait_until("a blocked queue", Duration::from_secs(30), || {
+        let client = client.clone();
+        let id = e.id;
+        async move {
+            let q = client.queue(&id).await.ok()?;
+            (q.blocked == Some(QueueBlock::Committee)).then_some(q)
+        }
+    })
+    .await;
+    assert_eq!((q.queued, q.in_custody), (5, None), "{q:?}");
     assert_eq!(c.client().log(&e.id).await.unwrap(), log_before);
     let info_after = c.client().election(&e.id).await.unwrap();
     assert_eq!(

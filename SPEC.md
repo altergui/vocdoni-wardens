@@ -37,6 +37,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [6.2 What if wardens are down?](#62-what-if-wardens-are-down)
   - [6.3 What the hub can and cannot do](#63-what-the-hub-can-and-cannot-do)
   - [6.4 Ballot order](#64-ballot-order)
+  - [6.5 Ingest queue](#65-ingest-queue)
 - [7. Verified mode](#7-verified-mode)
   - [7.1 Admission rules](#71-admission-rules)
   - [7.2 Verified tally](#72-verified-tally)
@@ -292,15 +293,17 @@ sequenceDiagram
    `Ready`. Voters check every key signature against their local trusted list before they build a
    ballot.
 
-2. **Voting.** The voter builds a package and signs it with ML-DSA. The sequencer submits packages
-   in batches. The hub checks each one (voter in the census or holding a credential, signature
-   valid, no duplicate, voter cap) and offers the batch to all wardens, each package with its
+2. **Voting.** The voter builds a package and signs it with ML-DSA, and the voter or a sequencer
+   submits it. The hub checks each envelope (voter in the census or holding a credential,
+   signature valid, no duplicate, voter cap), stores the valid ones in its *ingest queue* and
+   answers at once with one outcome per envelope ([Ingest queue](#65-ingest-queue)). It forms
+   batches from the queue in arrival order and offers each to all wardens, each package with its
    voter's key, signature and credential. Every warden runs the same checks, then writes the batch to disk and returns a
    *custody ack*:
    an SLH-DSA signature that says "I hold this batch". The ack covers the election, the batch
    number, the previous log head and the batch digest `D_b`. The *quorum* q is the number of acks
    the hub needs before it appends the batch to the log. Those q acks form the batch's
-   *certificate*, which goes back to the sequencer as proof that the batch is stored. After
+   *certificate*: with the batch's package digests anyone can check that a ballot is stored. After
    acking, each warden tries to open its share of every package and notes which ones fail. A voter
    may vote again; its package with the highest signed `cast_at` wins ([Ballot order](#64-ballot-order)).
 
@@ -533,7 +536,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 10 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 10 sends each warden its own ciphertexts in the custody offer |
+| `PROTOCOL_VERSION` | 11 | `wardens_protocol::wire` | Hub and warden sessions and wire types, and the `wardens-protocol` header of every ballot submission; 11 queues submitted ballots ([Ingest queue](#65-ingest-queue)) |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
@@ -545,11 +548,11 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 17 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times |
+| `HUB_SCHEMA_VERSION` | 18 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`) |
 | `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
-directory, except that the hub migrates a version 16 file to 17
+directory, except that the hub migrates a version 16 or 17 file to 18
 ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ### 4.2 Hashing and domain separation
@@ -773,12 +776,14 @@ Both modes have a voter cap `N`: the census size, or `max_voters`. At most `N` d
 enter the log, and every bound on the tally relies on it: `max_value · N < p`, the packing slot
 width and the aggregate norm bound.
 
-- The hub's election worker checks it when a batch is about to be offered. In position order, a
-  voter id already logged, held in quarantine or met earlier in the batch passes; a new one passes
-  while slots remain and is otherwise refused with `VoterCapReached`, which rejects the whole
-  batch. HTTP admission does not check the cap, so concurrent submissions cannot pass it
-  together, and the commit checks it once more (`VoterCapReached` again). A held package keeps its
-  voter's slot until it is rejected or dropped.
+- The hub checks it when it queues an envelope: near the cap, a voter with nothing logged, held or
+  queued is refused `VoterCapReached` once the voters logged or held plus the new voters queued
+  reach `N` ([Ingest queue](#65-ingest-queue)). The election worker checks it again when a batch
+  is about to be offered: in position order, a voter id already logged, held in quarantine or met
+  earlier in the batch passes; a new one passes while slots remain and is otherwise refused
+  `VoterCapReached` alone, the rest offered. This worker offers one batch at a time, so concurrent
+  submissions cannot pass the cap together, and the commit checks it once more. A held package
+  keeps its voter's slot until it is rejected or dropped.
 - Every warden refuses to ack an offer, and to store a caught-up batch, when the distinct voter ids
   of its committed batches before it plus those of the batch exceed `N`. Pending batches do not
   count, so every honest warden at one log head decides alike.
@@ -822,7 +827,7 @@ A warden can be down, slow or restarting at any time. The table shows what each 
 |---|---|---|---|
 | Creating the election | Every committee warden connected to the hub | 0 | The hub refuses with `CommitteeNotConnected`. Nothing is created |
 | Key ceremony | A signed key from all ν wardens within `ceremony_timeout`. A warden that reconnects in time gets the request again | 0 at the deadline | `Failed(CeremonyTimeout)`. Wardens destroy their seeds after `end + MAX_TALLY_DEADLINE`. Create a new election |
-| Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
+| Voting | q custody acks per batch within `ack_timeout` | ν − q | The offer fails and the log is unchanged. The election stays `Ready`, its ballots stay queued and the hub offers them again with backoff ([Ingest queue](#65-ingest-queue)) |
 | Close | Exclusion reports (verified: Ready messages). The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in (verified: r, once every missing warden is down, refused or silent, at the latest at `ready_deadline`; then r freeze acks) | ν − θ (verified: ν − r) | The hub keeps waiting. With too few at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
 | Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
 | After the tally | Nothing | Any | The result stands. A warden destroys its seed, and deletes its own ciphertexts with it, when it learns the result after an authorized close, which a warden that missed the close checks from the organizer's signature or `end`; at the latest at `end + MAX_TALLY_DEADLINE`. The hub deletes every private ciphertext with the terminal state ([Custody](#25-custody)) |
@@ -860,8 +865,10 @@ tally is computed.
 
 A crash loses no committed data. The hub keeps everything in sqlite and resumes every open election
 when it restarts. The final manifest and the exclusion set are written once and never recomputed,
-so a restarted hub serves the same bytes as before. Wardens reconnect on their own. A batch that
-was still collecting acks is dropped, and the sequencer submits it again. The timers run on the
+so a restarted hub serves the same bytes as before. Wardens reconnect on their own. A ballot the
+hub answered `Queued` is in its database: a batch that was still collecting acks is offered again
+in the same order, so with the same `D_b`, and no client sends anything again
+([Ingest queue](#65-ingest-queue)). The timers run on the
 wall clock from stored timestamps, so a hub that stays down past `ceremony_timeout` or
 `tally_deadline` fails the election when it comes back.
 
@@ -892,7 +899,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Stop or stall the election | No result. The hub is trusted for liveness |
 | Lose, withhold or alter a warden's private ciphertexts | Liveness only. That warden can neither open nor complain and acks no freeze or tally until it holds them; once fewer than θ (verified: r) wardens hold every counted package's ciphertext, the election fails. No ballot is excluded and no sum is wrong |
 | Keep the private ciphertexts after the terminal state | Their privacy toward a later breach of the hub rests on its deletion ([Privacy](#153-privacy)) |
-| Refuse or delay ballots | Censorship |
+| Refuse or delay ballots | Censorship. A ballot the hub answered `Queued` and never offers stays `Queued` in its voter's status, which shows it |
 | Submit a voter's held, never-logged ballot late | It counts only if its `cast_at` is the voter's latest; a voter overrides it by casting again ([Ballot order](#64-ballot-order)). An honest hub refuses it once a later ballot of the voter is logged or held |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. In an unverified election wardens accept the exclusion set the hub sends, and one warden's report can exclude any package; `verify_election` catches an exclusion set that the signed reports do not give only afterwards, and cannot tell a lying report from a true one. A verified election excludes only proven-bad packages, so the hub can shrink the counted set only by censoring batches before they are logged, until `end` unless the organizer closes earlier |
@@ -921,12 +928,13 @@ same way from the log: the hub, every warden and every verifier.
   the window only, since a logged batch is checked after the fact.
 - The SDK sets `cast_at` from the machine clock, clamped to `[start, end]`. A voter whose clock runs
   more than 300 s ahead is refused.
-- The hub refuses a package whose `cast_at` is below the latest `cast_at` of the voter's logged or
-  held packages, or of an earlier package of the voter in the same batch, since it could never be
-  counted: `CastAtBehind { min }` carries that latest `cast_at`. A tie passes, and of two logged
-  packages cast at the same second the later logged one counts. Before any signature check the hub
-  compares with the logged packages only (they are public); the worker's check after admission
-  adds the held ones, and the commit refuses again any package its voter's logged ones outrank.
+- The hub refuses a package whose `cast_at` is below the latest `cast_at` of the voter's logged,
+  held or queued packages, or of an earlier package of the voter in the same batch, since it could
+  never be counted: `CastAtBehind { min }` carries that latest `cast_at`. A tie passes, and of two
+  logged packages cast at the same second the later logged one counts. Before any signature check
+  the hub compares with the logged packages only (they are public); the enqueue transaction adds
+  the held and queued ones, the worker checks the logged and held ones again before the offer, and
+  the commit refuses again any package its voter's logged ones outrank.
   So a voter whose device clock runs behind its earlier ballot, or who revotes right after a
   coercer logged a ballot dated `CLOCK_SKEW` ahead, is told, not silently outranked. The SDK
   (`cast_ballot`, `Voter::cast`) signs the ballot again once, cast at `max(clock, min)`, and
@@ -941,6 +949,151 @@ same way from the log: the hub, every warden and every verifier.
   voter's later one. Whoever holds a signed ballot that was never logged (the hub, or a sequencer)
   can still submit it until the window closes, and it counts if no later ballot of that voter is
   in the log. The voter overrides it by casting again.
+
+### 6.5 Ingest queue
+
+The hub keeps every ballot it accepted and has not logged yet in a durable queue, in its own
+database: table `ingest_queue`, one row per envelope, in arrival order per election (`seq`, from
+`elections.next_seq`). A row holds the public form of the package, the voter key and signature,
+the CSP signature and the ballot proof; its ciphertexts go to `cts` in the same transaction, like
+a logged or held package's, and no other table holds one ([Custody](#25-custody)). A row leaves the
+queue in the transaction that logs it (`commit_batch`), holds it in quarantine, or refuses it; a
+refused row's ciphertexts go with it and `ingest_refused` records why (an `AdmissionError`), for
+the status route. The triggers keep the invariants: a row is inserted only while its election is
+`ready` with no organizer close accepted (`ingest_queue_open_only`), the transaction that records
+`Finished` or any `Failed` state deletes the election's rows, and `elections.queued_rows`,
+`queued_bytes` and `queue_head` (the lowest `seq` still queued, `next_seq` when none) follow every
+insert and delete.
+
+**Submission.** `POST /v1/elections/{id}/batches` carries a `SubmitBatch` of 1 to `max_batch`
+envelopes and the header `wardens-protocol: 11`; without it, or with another value, it is refused
+400 `ProtocolVersion` before the body is read, so a client that expects another answer stores
+nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
+organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
+keeps in memory (503 `Busy` with a random 2-5 s `Retry-After` over a cap, before the body is
+decoded), the body caps of [Limits](#155-limits), the envelope count, and the election's queue
+cap again with that count, so a request the queue has no room for costs no signature check. The
+counts follow every enqueue and every worker transaction that takes rows out of the queue, and are
+read again every second while a queue is at a cap. Each envelope whose
+header names this election and whose key matches its voter id is looked up by its package digest
+and `(voter_id, nonce)`, with no signature check: the same package logged is `AlreadyLogged
+{batch_no, position}`, the same package queued is `AlreadyQueued {seq}`, a package ever
+quarantined is refused `DuplicatePackage`, the voter's nonce under another digest in the log, the
+quarantine or the queue is refused `ReusedNonce`, and a `cast_at` below the voter's latest logged
+one is refused `CastAtBehind`. The others go through admission ([Eligibility
+check](#52-eligibility-check), and in a verified election the ballot proof) under one of
+`available_parallelism` hub-wide admission seats, waited for at most `--admission-wait-ms` (5 s)
+before `Busy`; a repeat within the request is `DuplicatePackage` or `ReusedNonce`. The admitted
+envelopes go to one enqueue writer, which commits up to 1,024 rows, 64 MiB or 5 ms of arrivals
+from all requests in one IMMEDIATE transaction; if it fails, each request's envelopes are committed
+in a transaction of their own, so one request cannot fail the others. Once a minute the writer
+logs at `info` its group commits (`enqueue_groups`, one fsynced transaction each), their rows
+(`enqueue_rows`) and the p95 and the maximum of their wait for the writer mutex
+(`writer_wait_ms_p95`, `writer_wait_ms_max`). The enqueue transaction decides every outcome: it
+repeats the lookups above against the log, the quarantine and the queue, refuses a voter with
+`max_rejected_per_voter` rejected packages (`TooManyRejected`, verified elections), a `cast_at`
+below the voter's latest held or queued one (`CastAtBehind`), a voter with
+`--max-queued-per-voter` (2) envelopes queued (`VoterQueueFull`), and near the voter cap a new
+voter once the voters logged or held plus the new voters queued reach `N` (`VoterCapReached`); once
+the election stopped taking ballots it stores nothing and answers the whole request `NotOpen`,
+unless an envelope of it is already logged or queued: then each envelope gets that outcome or
+`Refused { ElectionClosed }`, so a resend still learns where its ballot is. It answers `Busy` if
+the request would pass a queue cap. An accepted envelope is inserted (`Queued {seq}`) with `ON
+CONFLICT DO NOTHING`, its ciphertexts go to `cts`, and any refusal record of its digest is
+deleted. The hub answers 202 with `SubmitResponse { outcomes }`, one `SubmitOutcome` per envelope
+in request order, only after that transaction commits; a request whose every envelope is refused
+is answered 202 too. A crash before the answer leaves the client to send again and be told
+`AlreadyQueued`.
+
+**Batches.** Each election's worker forms batches from its queue, one in custody at a time, and
+only while at least `quorum_q` committee members are connected. After a failed offer, or after a
+restart, the rows marked `offered` are offered again in the same order (`batch_pos`), so `D_b` is
+the same and a warden that acked it sends its stored ack. Otherwise the batch is the oldest
+`queued` rows, up to `max_batch` and `MAX_BATCH_BYTES` (`envelope_bytes` of the public form, the
+`bytes` column); a batch below `--batch-fill` (default `max_batch`) waits until its oldest row is
+`--batch-linger-ms` (250 ms) old. Several envelopes of one voter may share a batch, in `seq` order.
+Right before the offer the worker repeats the order-dependent checks of the old synchronous path
+per row against the log and the quarantine as they are (only this worker changes them for its
+election), and the marking transaction then removes the rows found logged or refused: a row
+already logged leaves the queue, and a row whose nonce is used or quarantined, whose digest was
+quarantined, whose voter has `max_rejected_per_voter` rejections, whose `cast_at` its voter's
+logged or held packages or an earlier row of the batch outrank, or whose new voter is over the cap
+leaves it with its ciphertexts and a refusal record (`ingest_refused`). A row whose ciphertexts in
+`cts` are damaged is refused `CustodyRefused` the same way and logged at `error`. A refusal never
+deletes the ciphertexts of a digest that the log or the quarantine holds. While a batch is in
+custody the worker reads the next window; it re-reads the rows' state before the offer, so a refusal
+or a terminal state in between wins. A commit (`commit_batch`) takes its rows out of the queue in
+its transaction, and the worker forms the next batch at once, without waiting for a tick; it does
+the same after an offer whose rows all left the queue. A verified NACK moves a row to the quarantine
+in the transaction that holds or parks it (its ciphertexts stay, the quarantine owns them); a NACKed
+row the quarantine has no room for is refused `QuarantineFull`. Re-admission of held packages
+alternates with queue batches. While the held packages fill the bound of [Admission-time
+complaints](#721-admission-time-complaints) no queue batch is formed, and a queued ballot's status
+says so (`blocked: HeldCaps`).
+
+A timeout, a quorum out of reach, a failed ack round or a failed commit leaves the rows `offered`:
+the election backs off 1 s, doubling to 30 s, and the backoff resets on a commit. A stock warden
+that refuses the whole offer answers it with an `Error`; the offer ends as soon as the refusals
+leave q acks out of reach. Only an offer that more than ν − q members refused for its envelopes
+(`BatchRejected`, `BadRequest` or a NACK) counts towards isolating an envelope: silent wardens,
+wardens that answer another error and failures of the hub only back off, and never cost a ballot.
+After three refused offers of one batch only its first half is offered, the second going back to
+`queued` and offered next, before any fresh window, down to one envelope; one envelope refused
+three times alone is refused `CustodyRefused` and logged at `error` with the wardens' last
+refusal. Each new composition backs off from 1 s again. So, whatever the backlog, an envelope the
+committee refuses keeps the others out for at most `3 × (ceil(log2 max_batch) + 1)` failed offers
+(30 at 512), each composition backing off from 1 s.
+
+**Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
+>= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger
+`ingest_queue_open_only` refuses a row once an organizer close is stored. Rows queued before that
+moment are still offered, in `seq` order, for at most `--close-drain-secs` (45 s, at most 50 s, 10 s
+under the wardens' close skew of 60 s after `end`) after it; the close runs once the queue is empty
+or the drain is over, and after any batch in custody. The transaction that ends the drain deletes
+every remaining row with its ciphertexts and records each as `ElectionClosed`; the close
+transaction refuses to run on a queue that is not empty. A verified election then waits for its
+held packages as before.
+
+**Status.** `GET /v1/elections/{id}/packages/{digest}` answers, in this order: `Logged`, then
+`Quarantined` or `Rejected`, then `Queued { seq, ahead, since_ms, retry_after_ms, blocked }`, then
+`Refused { error, at_ms }`, else `Unknown`, all read in one snapshot, so a ballot that moves from
+the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
+refused in between are counted) read from two rows, so no status query scans the queue;
+`retry_after_ms` is one second per batch ahead, 1 to 10 s; `blocked` is `Committee` while fewer
+than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
+only for rows that were queued.
+
+`GET /v1/elections/{id}/batches/{n}/digests` answers `BatchDigestsResponse { entry, digests }`: a
+log entry with its certificate and the package digests in position order, about 32 bytes a
+package, served with `Cache-Control: public, max-age=31536000, immutable` and outside the heavy-read
+seats. A client certifies a logged ballot with it (`wardens_sdk::flow::check_logged`): the
+certificate's fields equal the entry's, `log_head` follows from `prev_head`, `batch_no` and `D_b`,
+`CustodyCertificate::verify_with_digests` holds against the local trusted list (`K` and `D_b` from
+the digests, then q acks), and the ballot's digest is in the list. A 512-package batch costs about
+16 KiB of digests plus the certificate (7,856 bytes per ack; about 56 KiB at ν = 5) to certify
+instead of its packages. The Rust SDK's `Sequencer::wait_logged` and
+`wait_logged` poll each status from 1 s, doubling to 10 s and never sooner than `retry_after_ms`,
+until it leaves the queue, and certify every logged ballot this way (`Fate`); a package refused
+`DuplicatePackage` is one the hub held before, so its status is followed too. The caller's timeout
+ends only a queue that does not move: a poll that finds a ballot's `ahead` lower than the last one
+keeps the wait going 4 × `retry_after_ms` past it, the hint taken between 1 s and 10 s.
+
+`GET /v1/elections/{id}/queue` answers `QueueStatus` in counts only: rows `queued` and `offered`,
+`queued_bytes`, `oldest_age_ms`, the batch `in_custody`, packages logged in the last minute, the
+failed offers of the batch being offered, the wardens' last refusal of an offer, and `blocked`.
+
+**Limits.** An election queues at most `--max-queued-ballots` (1,000,000) envelopes and
+`--max-queued-bytes` (64 GiB of `bytes`; the ciphertexts add ν × 1,088 bytes per envelope); all
+elections together at most `--max-queue-bytes-total`, by default 80 % of the free bytes of the
+data directory's filesystem plus the bytes queued, read every 5 s. If the free space cannot be
+read, the hub-wide cap is `--max-queue-bytes-total` if set, else there is none, logged at `error`.
+The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the log's copy of each
+ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
+`Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
+
+**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 17` refuses while any row is queued,
+then drops what schema 18 added and sets version 17, for a hub of protocol 10 with wardens of
+protocol 10 ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ## 7. Verified mode
 
@@ -978,8 +1131,8 @@ described in sections 2 to 6.
   rejects it for good. An honest package has no valid complaint, so no warden, and no group of
   wardens, can reject or exclude it; a voter who sends bad ciphertexts only gets its own ballot
   rejected.
-- Batches are capped by bytes, not by count; see [Limits](#155-limits). `Sequencer::submit_batches`
-  splits a batch to fit.
+- Batches are capped by bytes, not by count; see [Limits](#155-limits). `Sequencer::enqueue_batches`
+  splits a submission to fit.
 
 ### 7.2 Verified tally
 
@@ -998,12 +1151,12 @@ parallel): it checks its own ciphertext against the package's `cd_i` (a mismatch
 fault, answered with an error, never a NACK; [Custody](#25-custody)), then derives its seed and
 randomness and checks the package's `t0_i`. If some do not open
 it acks nothing and answers with a signed `CustodyNack` listing them. The hub moves each NACKed
-package to a quarantine (persisted, per election), or refuses it to the submitter when the
-quarantine is full, and offers the rest of the batch again at once: an honest package costs one more
-offer round (about one more 120 ms signature per warden plus the ballot proof checks at release
-speed), not a timeout. The submitter gets the batch as logged and the packages left out
-(`BatchCommittedResponse.quarantined` and `.refused`; a batch left empty is refused with
-`AdmissionError::Quarantined` or `QuarantineFull` per package). A NACK that holds nothing (its
+package to a quarantine (persisted, per election), in the transaction that takes it out of the
+ingest queue, or refuses it (`QuarantineFull`) when the quarantine is full, and offers the rest of
+the batch again at once: an honest package costs one more offer round (about one more 120 ms
+signature per warden plus the ballot proof checks at release speed), not a timeout. Each
+package's status tells its submitter (`Logged`, `Quarantined`, `Refused { QuarantineFull }`,
+[Ingest queue](#65-ingest-queue)). A NACK that holds nothing (its
 warden at `max_held_per_warden`, ignored, or already counted for this batch) leaves its package in,
 since q others may still ack; only once the offer can no longer reach q are such packages taken out,
 held and offered alone after the rest commits, never refused. An offer ends at once, with
@@ -1096,9 +1249,9 @@ round and no disk: the dropped row keeps only its digest). An election holds at 
 `max_quarantine` (10,000) packages through NACKs; parked packages (taken out only when q was out of
 reach) are outside that cap and every other, about 0.7 MB each with the ballot proof, and still one
 per voter. What the quarantine retains is bounded before any new batch is offered: once an election
-holds `max_quarantine + max_parked` (11,000) packages or `max_held_bytes` (4 GiB) of them, new
-batches get `Busy` until re-admission drains them; a batch adds at most `max_batch` packages past
-the bound. One warden's NACKs hold at most `max_held_per_warden`
+holds `max_quarantine + max_parked` (11,000) packages or `max_held_bytes` (4 GiB) of them, no
+batch is formed from the ingest queue until re-admission drains them (`blocked: HeldCaps`); a batch
+adds at most `max_batch` packages past the bound. One warden's NACKs hold at most `max_held_per_warden`
 (1,000) packages not yet offered again. Only one NACK per warden acts on a batch, across its offers.
 Each package re-admitted and logged with other wardens' acks and no valid complaint gives its
 NACKing wardens a strike, and a valid complaint of that warden arriving later (the package is then
@@ -1106,15 +1259,9 @@ excluded at the freeze) reverses it. A warden with `max_unproven_nacks` (8) unre
 its NACKs ignored until its proofs bring it below that, so an honest warden only behind on proving
 during a flood gets its NACKs back; one whose signed Ready or signed complaint failed its check
 has them ignored for good (both persisted). `GET /packages/{digest}` tells a submitter what became of a package
-(logged, quarantined with the NACKing indices, or rejected with the warden and its proof, checkable
-with `verify_rejection`). `Sequencer::submit_batch` uses it when a retry finds packages already
-there (after a timeout or a hub crash): if every package is there and the logged ones are in one
-batch it returns that batch's certificate with the held packages left out. If only some are, and
-each of those is held, rejected, or logged at the batch and position the hub names (checked against
-the verified log and that batch's packages), it drops them and sends the rest within the caller's
-`RetryPolicy` (the resubmission costs no attempt), lists the held ones as left out and the logged
-ones in `BatchCommittedResponse.already_logged`, and reports errors at the caller's positions.
-Otherwise it returns `DuplicatePackage`.
+(queued, logged, quarantined with the NACKing indices, rejected with the warden and its proof,
+checkable with `verify_rejection`, or refused out of the queue). The SDKs follow it to learn
+what became of each submitted ballot ([Ingest queue](#65-ingest-queue)).
 
 #### 7.2.2 Complaint proving
 
@@ -1844,8 +1991,7 @@ Complaint proof cost (BENCHMARK.md, one complaint per proof):
 Complaints are resolved at admission ([Admission-time complaints](#721-admission-time-complaints)).
 Before it acks a verified batch each warden opens every package; if one does not open it acks
 nothing and sends a signed `CustodyNack`. The hub moves the NACKed packages to a quarantine, logs
-the rest of the batch at once and tells the submitter which ones it holds
-(`BatchCommittedResponse.quarantined`). The warden proves the complaint in the background and
+the rest of the batch at once, and each held package's status says so (`Quarantined`). The warden proves the complaint in the background and
 uploads it during voting; the hub checks it once and rejects the package for good.
 `GET /packages/{digest}` then answers `Rejected { index, proof }`, which anyone checks with
 `wardens_sdk::verify_rejection` against the verified key set. After a custody quorum the batch
@@ -1861,8 +2007,8 @@ requested while packages are held answers `Ready` and runs once none is, waiting
 ballot and keeps it out only if re-admission is still behind when the close runs: a liar's 1,000
 held honest packages need about 30 re-admission offers, a minute or two at release speed
 ([Admission-time complaints](#721-admission-time-complaints)). Abuse is bounded: a full
-quarantine (`max_quarantine`, 10,000) refuses the package to its submitter
-(`BatchCommittedResponse.refused`); one warden's NACKs hold at most `max_held_per_warden` (1,000)
+quarantine (`max_quarantine`, 10,000) refuses the package (`Refused { QuarantineFull }`); one
+warden's NACKs hold at most `max_held_per_warden` (1,000)
 packages; each package it NACKed that is logged without its valid complaint is a strike, and at
 `max_unproven_nacks` (8) unreversed strikes its NACKs are ignored until late proofs reverse them;
 a voter with `max_rejected_per_voter` (3) rejected packages has the next ones refused
@@ -2219,8 +2365,11 @@ for wardens and SDK clients.
 Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, requests get 503
 `Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
-and `--partial-grace-secs`. The batch queue has `--max-batch`, `--max-queued-batches`,
-`--batch-queue-wait-ms` and `--max-batch-waiters` (see [Limits](#155-limits)). `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
+and `--partial-grace-secs`. The ingest queue has `--max-batch`, `--batch-fill`,
+`--batch-linger-ms`, `--close-drain-secs`, `--admission-wait-ms`, `--max-queued-ballots`,
+`--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
+queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
+`--max-batch-waiters` are accepted and ignored with a warning, for one release. `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
 and `--cors-write-origin` allow browser origins ([Explorer API](#135-explorer-api)). Who may create
 elections is a flag too: `--organizers <file>` (one hex ML-DSA-65 public key per line, `#`
 comments) or, for development and tests only, `--allow-any-organizer`; the two exclude each other,
@@ -2229,15 +2378,19 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 17 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. The one
-exception is the hub's version 16, which both hub binaries migrate on open, in the transaction
-that reads the version: they add the tables `election_metadata`, `election_events`,
-`election_wardens` and `warden_seen` and the index `log_packages(election_id, cast_at)`, fill
-`election_wardens` from each stored election's params, and set version 17; no existing table
-changes, and a failure leaves the file at 16. A version 16 binary refuses a version 17 file, so
-going back to it needs a copy of the database taken before the upgrade. A new hub database uses
-16 KiB pages. The protocol version (10), the params version (5), the package version
+Both databases carry a schema version (`PRAGMA user_version`: 18 for the hub, 14 for a warden),
+and a binary refuses any other version: a new release starts from a new data directory. The
+exceptions are the hub's versions 16 and 17, which both hub binaries migrate on open, in the
+transaction that reads the version. From 16 they add the tables `election_metadata`,
+`election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
+cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17
+they add the tables `ingest_queue` and `ingest_refused` with their indexes and triggers and the
+`elections` columns `next_seq`, `queue_head`, `queued_rows` and `queued_bytes` (version 18). No
+other table changes, and a failure leaves the file as it was. An older binary refuses a version 18
+file; `wardens-hub --data-dir <dir> --downgrade-schema 17` takes it back to 17 in one transaction,
+and is refused while any envelope is queued ([Ingest queue](#65-ingest-queue)). No backup is
+restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
+pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (11), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -2303,10 +2456,13 @@ residual bound under [Proven complaints](#10-proven-complaints).
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.
 - Within one election the hub keeps one batch in custody at a time, so one election moves at most
-  about one batch per ack round trip.
-- A full election queue makes a submission wait in FIFO order (hub flag `--batch-queue-wait-ms`, at
-  most 16 waiters per election) before it gets 503 `Busy` with a randomized `Retry-After`. The SDK's
-  default `RetryPolicy` backs off with jitter and honours it.
+  about one batch per ack round trip. It forms each batch from its ingest queue as large as the
+  caps allow ([Ingest queue](#65-ingest-queue)), whatever the clients send, so lone voters share
+  custody rounds.
+- A submission is answered once its envelopes are checked and stored, not once they are logged; a
+  full queue answers 503 `Busy` with a randomized `Retry-After`, which the SDK's `RetryPolicy`
+  honours. The enqueue writer commits the envelopes of many requests in one transaction; the
+  election workers' commits and it take turns on the hub's one database writer.
 - The hub and the wardens SHOULD run with `MALLOC_ARENA_MAX=2`: under constant load glibc's per-thread
   arenas grow the hub's memory.
 - One warden down at close adds up to `report_timeout` (30 s) before the hub freezes the
@@ -2341,13 +2497,13 @@ a hub test fails when the two differ and when a route is missing from it.
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
 | `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, and the `timeline` |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), and the `timeline` |
 | `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
 | `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
-| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof |
+| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected`, `queued`, `refused` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof; a queued one adds `position` (at most this many queued before it) and `since`, a refused one its `reason` and `at`, nothing of the queued row ([Ingest queue](#65-ingest-queue)) |
 | `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
@@ -2935,17 +3091,20 @@ nothing. A live election whose
 seed is missing or does not match its key gets no custody ack and no new freeze ack.
 
 Both databases hold delivery ciphertexts until a deletion point ([Custody](#25-custody)): the hub
-every `ct_i` of each logged or held package, a warden its own `ct_i`. The hub deletes an election's
-in the transaction that records `Finished` or any `Failed` state, a held package's when it is dropped
-or rejected, and at start-up those of every election already terminal; a warden deletes its own in
+every `ct_i` of each queued, logged or held package, a warden its own `ct_i`. The hub deletes an
+election's in the transaction that records `Finished` or any `Failed` state, a held package's when
+it is dropped or rejected, a queued package's when it is refused ([Ingest queue](#65-ingest-queue)),
+and at start-up those of every election already terminal; a warden deletes its own in
 the transaction that records the seed destruction, and at start-up those of every election already
-destroyed. The terminal and the destruction transaction run with `PRAGMA secure_delete = ON`,
+destroyed. The terminal and the destruction transaction, the refusal of a queued package after
+failed offers (`CustodyRefused`) and the end of the close drain run with `PRAGMA secure_delete = ON`,
 followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. A reader open
 at that moment keeps the checkpoint from truncating: the truncation is then skipped and logged,
 and the WAL MAY hold the deleted ciphertexts until a later checkpoint overwrites them. A failed
 checkpoint is logged the same way; neither undoes nor fails the committed transaction, and the
 warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
-dropped or rejected, and of a pending batch that is replaced, run with `secure_delete` off.
+dropped or rejected, of a queued package refused before its offer or for lack of room in the
+quarantine, and of a pending batch that is replaced, run with `secure_delete` off.
 Erasure is logical: SQLite zeroes only what that one transaction frees.
 Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
 still in use and in pages freed by earlier transactions, and nobody can verify that a party erased
@@ -2994,19 +3153,16 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - By default at most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to
   its `--batch` if that is larger), and never more than 4,096 (`MAX_BATCH_PACKAGES`, which wardens
   enforce whatever the hub's setting); with real ballots the 48 MiB byte cap below binds long
-  before either (about 70 ballots of 8 fields at ν = 5 with their proofs). At most 16 batches per
-  election queued or in admission
-  (`--max-queued-batches`). On a full queue up to 16 submissions per election
-  (`--max-batch-waiters`) wait for a slot in arrival order, for at most 5 s
-  (`--batch-queue-wait-ms`); the others, and those that time out, get 503 `Busy` with a random
-  1-3 s `Retry-After`, before any signature is checked. The SDK backs off exponentially with
-  jitter. `RetryPolicy::default()` sleeps at most 60 s in total between its up to 16 attempts,
-  but each attempt can itself wait `--batch-queue-wait-ms` and then for custody, so one call can
-  last well over 60 s. `RetryPolicy::backoff` is the base of that exponential wait, not a
-  fixed wait between attempts, so a policy of many short attempts ends on the 60 s budget.
+  before either (about 70 ballots of 8 fields at ν = 5 with their proofs). A request is capped
+  the same way, so every batch formed from the queue fits. The ingest queue's caps (per election,
+  per hub, per voter) are in [Ingest queue](#65-ingest-queue); a request over the election's or
+  the hub's gets 503 `Busy` with a random 2-5 s `Retry-After` before its body is decoded. The SDK
+  backs off exponentially with jitter. `RetryPolicy::default()` sleeps at most 60 s in total
+  between its up to 16 attempts. `RetryPolicy::backoff` is the base of that exponential wait, not
+  a fixed wait between attempts, so a policy of many short attempts ends on the 60 s budget.
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. Request
   bodies being read or admitted share a hub-wide budget of 256 MiB (four 64 MiB bodies); a body
-  that finds no room within `--batch-queue-wait-ms` gets `Busy`. A body not complete within
+  that finds no room within `--admission-wait-ms` (5 s) gets `Busy`. A body not complete within
   `body_read_timeout` (120 s) of its reservation, whether no byte comes or it trickles in, is
   refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
   most that long each. A batch for an unknown, finished, failed or not yet open election, or for one
@@ -3015,13 +3171,14 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   stays authoritative). A close or extension body is capped at 64 KiB and read from a budget of
   its own (sixteen such bodies, each within 10 s), so uploads filling the body budget never keep the
   organizer from closing or extending.
-- A submission takes its queue slot or waiter seat before its signatures are checked, so
-  unauthenticated requests with a plausible header can hold them and push honest submitters of
-  one election to `Busy`. A deployment SHOULD put a per-client rate limit in front of the batch route.
+- A submission holds its share of the body budget and, while its envelopes are checked, one
+  admission seat, so unauthenticated requests can push honest submitters to `Busy`; they store
+  nothing, since only an envelope signed by an eligible voter is queued. A deployment SHOULD put a
+  per-client rate limit in front of the batch route.
 - The hub's database has one writer and 4 read-only WAL connections for the protocol API.
   `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large
   responses and share `--heavy-reads` seats (default 4); a request that finds none free within
-  `--batch-queue-wait-ms` gets `Busy`. Without those seats, unauthenticated reads could stall
+  `--admission-wait-ms` gets `Busy`. Without those seats, unauthenticated reads could stall
   every election on the hub, not only slow it. A response keeps its seat until it is written (in
   64 KiB frames, each a copy, so a frame the connection still holds keeps 64 KiB, not the response)
   or its client goes away; one not written within `heavy_write_timeout` (10 s) plus its size at
@@ -3049,7 +3206,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   plain-http hub sends none of these headers, and any client can omit them. A page can therefore
   still hold the unreserved seats, and nothing stops a script from holding all of them.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
-  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
+  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::enqueue_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
   The shared batch check refuses a larger batch (`BatchCheckError::TooLarge`) for every caller: the
   hub, a warden's custody offer and catch-up, before any envelope is checked.
@@ -3234,6 +3391,15 @@ receipts. No protocol or verification logic is written in TypeScript. Its limits
 - Recovery after a lost answer is the caller's: `onPrepared` and `onBuilt` hand over the draft
   election or the signed ballot before the first POST. A ballot whose outcome is unknown can be
   followed by its receipt but is not retried with a new signature.
+- `castBallot` returns once the hub queued the ballot (`status: 'queued'`), which certifies
+  nothing; `waitForBallotStatus` follows it to `logged`, with the certificate checked from
+  `GET /batches/{n}/digests`, or to `refused` with the reason ([Ingest queue](#65-ingest-queue)).
+  It polls from 1 s, doubling to 10 s and never sooner than the hub's `retryAfterMs`; its timeout
+  (by default 120 s to `logged`) ends only a queue that does not move: a poll that finds `ahead`
+  lower than the last one keeps the wait going 4 × `retryAfterMs` past it, taken between 1 s and
+  10 s. A logged ballot is certified only from the batch its status names. Every POST carries
+  `wardens-protocol`; a 408 and a proxy's 502-504 or 520-524 are retried, since a resend
+  of the same envelope is answered as already queued or logged.
 - Writes from a page need `--cors-write-origin` on the hub; a page that reads needs
   `--cors-origin` ([CORS](#cors)).
 - A stored election description is returned by `api.elections.metadata` only after WASM binds it

@@ -21,8 +21,12 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long)]
-    registry: PathBuf,
+    #[arg(long, required_unless_present = "downgrade_schema")]
+    registry: Option<PathBuf>,
+    /// Takes the database in `--data-dir` back to this schema version and exits: 17, from 18,
+    /// with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
+    #[arg(long, value_name = "VERSION")]
+    downgrade_schema: Option<i64>,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -39,14 +43,40 @@ struct Args {
     /// Maximum envelopes per batch.
     #[arg(long)]
     max_batch: Option<u32>,
-    /// Batches queued or in admission per election before a submission waits (default 16).
+    /// Longest wait for room for a request body, an admission seat or a large-read seat before
+    /// `Busy`, in milliseconds (default 5000).
     #[arg(long)]
+    admission_wait_ms: Option<u64>,
+    /// Envelopes queued per election before submissions get `Busy` (default 1000000).
+    #[arg(long)]
+    max_queued_ballots: Option<u64>,
+    /// Queued bytes per election before submissions get `Busy` (default 64 GiB).
+    #[arg(long)]
+    max_queued_bytes: Option<u64>,
+    /// Queued bytes of all elections (default 80 % of the free space plus the bytes queued).
+    #[arg(long)]
+    max_queue_bytes_total: Option<u64>,
+    /// Envelopes one voter may have queued at once (default 2).
+    #[arg(long)]
+    max_queued_per_voter: Option<u64>,
+    /// How long a batch below --batch-fill waits for more envelopes, in milliseconds (default 250).
+    #[arg(long)]
+    batch_linger_ms: Option<u64>,
+    /// Envelopes that form a batch without waiting (default --max-batch).
+    #[arg(long)]
+    batch_fill: Option<u32>,
+    /// After the close, how long queued envelopes are still offered, in seconds (default 45, at
+    /// most 50).
+    #[arg(long)]
+    close_drain_secs: Option<u64>,
+    /// Ignored (the queue replaced it); removed in the next release.
+    #[arg(long, hide = true)]
     max_queued_batches: Option<usize>,
-    /// Longest wait for a queue slot before `Busy`, in milliseconds (default 5000).
-    #[arg(long)]
+    /// Ignored (the queue replaced it; see --admission-wait-ms); removed in the next release.
+    #[arg(long, hide = true)]
     batch_queue_wait_ms: Option<u64>,
-    /// Submissions per election waiting for a queue slot before `Busy` (default 16).
-    #[arg(long)]
+    /// Ignored (the queue replaced it); removed in the next release.
+    #[arg(long, hide = true)]
     max_batch_waiters: Option<usize>,
     /// Custody ack timeout per batch (default 30).
     #[arg(long)]
@@ -113,10 +143,23 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    let text = std::fs::read_to_string(&args.registry)
-        .with_context(|| format!("reading registry {}", args.registry.display()))?;
+    if let Some(v) = args.downgrade_schema {
+        if v != 17 {
+            return Err(anyhow!("only --downgrade-schema 17 is supported"));
+        }
+        let db = args.data_dir.join("hub.db");
+        wardens_hub::store::downgrade_to_17(&db)
+            .with_context(|| format!("downgrading {}", db.display()))?;
+        tracing::info!(db = %db.display(), "hub database is at schema 17");
+        return Ok(());
+    }
+    let registry = args
+        .registry
+        .ok_or_else(|| anyhow!("--registry is required"))?;
+    let text = std::fs::read_to_string(&registry)
+        .with_context(|| format!("reading registry {}", registry.display()))?;
     let wardens: Vec<RegisteredWarden> = parse_warden_list(&text)
-        .map_err(|e| anyhow!("registry {}: {e}", args.registry.display()))?
+        .map_err(|e| anyhow!("registry {}: {e}", registry.display()))?
         .into_iter()
         .map(|(slh_pk, display_name)| RegisteredWarden {
             slh_pk,
@@ -124,24 +167,41 @@ async fn main() -> anyhow::Result<()> {
         })
         .collect();
     if wardens.is_empty() {
-        return Err(anyhow!(
-            "registry {} lists no warden",
-            args.registry.display()
-        ));
+        return Err(anyhow!("registry {} lists no warden", registry.display()));
     }
     let mut cfg = HubConfig::with_defaults(args.listen, args.data_dir, wardens);
     if let Some(n) = args.max_batch {
         cfg.max_batch = n;
     }
-    if let Some(n) = args.max_queued_batches {
-        cfg.max_queued_batches = n;
+    for (flag, set) in [
+        ("--max-queued-batches", args.max_queued_batches.is_some()),
+        ("--batch-queue-wait-ms", args.batch_queue_wait_ms.is_some()),
+        ("--max-batch-waiters", args.max_batch_waiters.is_some()),
+    ] {
+        if set {
+            tracing::warn!(
+                "{flag} is ignored: submissions are queued (SPEC.md \"Ingest queue\"); it goes in the next release"
+            );
+        }
     }
-    if let Some(ms) = args.batch_queue_wait_ms {
-        cfg.batch_queue_wait = Duration::from_millis(ms);
+    if let Some(ms) = args.admission_wait_ms {
+        cfg.admission_wait = Duration::from_millis(ms);
     }
-    if let Some(n) = args.max_batch_waiters {
-        cfg.max_batch_waiters = n;
+    if let Some(n) = args.max_queued_ballots {
+        cfg.max_queued_ballots = n;
     }
+    if let Some(n) = args.max_queued_bytes {
+        cfg.max_queued_bytes = n;
+    }
+    cfg.max_queue_bytes_total = args.max_queue_bytes_total;
+    if let Some(n) = args.max_queued_per_voter {
+        cfg.max_queued_per_voter = n;
+    }
+    if let Some(ms) = args.batch_linger_ms {
+        cfg.batch_linger = Duration::from_millis(ms);
+    }
+    cfg.batch_fill = args.batch_fill;
+    secs(args.close_drain_secs, &mut cfg.close_drain);
     cfg.organizers = args.organizers;
     cfg.allow_any_organizer = args.allow_any_organizer;
     if let Some(n) = args.max_live_elections_per_organizer {

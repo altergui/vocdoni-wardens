@@ -1,0 +1,394 @@
+//! The enqueue writer and the queue gauge (SPEC.md "Ingest queue"). One task takes the admitted
+//! envelopes of every request and stores them in group commits, so a lone ballot costs a share
+//! of one fsync; the gauge refuses a request over a queue cap before its body is decoded.
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot};
+use wardens_protocol::ElectionId;
+use wardens_protocol::wire::{ApiError, ErrorCode, SubmitOutcome};
+
+use crate::error::api_error;
+use crate::store::{self, EnqueueJob, Enqueued, QueueLimits};
+use crate::{AppState, now_ms};
+
+/// Rows, bytes (`envelope_bytes`) and arrival time one group commit takes at most.
+const GROUP_ROWS: usize = 1024;
+const GROUP_BYTES: usize = 64 * 1024 * 1024;
+const GROUP_WAIT: Duration = Duration::from_millis(5);
+
+/// Below this many free bytes on the data directory's filesystem every enqueue is `Busy`.
+pub const MIN_FREE_BYTES: u64 = 2 << 30;
+
+/// How often the free space is read and the hub-wide byte cap recomputed: bulk senders can
+/// write the 2 GiB floor in much less than a minute.
+const DISK_PERIOD: Duration = Duration::from_secs(5);
+
+/// While a queue is at a cap, the gauge is re-read this often besides after the worker's writes.
+const FULL_REFRESH: Duration = Duration::from_secs(1);
+
+/// How often the writer's group commits are summarized in the log.
+const STATS_PERIOD: Duration = Duration::from_secs(60);
+
+/// Requests waiting for the writer. A full queue makes the request wait (the body budget and
+/// the admission seats already bound how many there are).
+const PENDING: usize = 4096;
+
+struct Pending {
+    job: EnqueueJob,
+    reply: oneshot::Sender<Result<Enqueued, ApiError>>,
+}
+
+/// The handle requests send their admitted envelopes to.
+pub struct Ingest {
+    tx: mpsc::Sender<Pending>,
+    rx: Mutex<Option<mpsc::Receiver<Pending>>>,
+}
+
+impl Default for Ingest {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(PENDING);
+        Ingest {
+            tx,
+            rx: Mutex::new(Some(rx)),
+        }
+    }
+}
+
+impl Ingest {
+    /// Stores `job` in the next group commit and answers once it is durable.
+    pub async fn enqueue(&self, job: EnqueueJob) -> Result<Enqueued, ApiError> {
+        let (reply, rx) = oneshot::channel();
+        let stopped = || api_error(ErrorCode::Unavailable, "hub is stopping");
+        self.tx
+            .send(Pending { job, reply })
+            .await
+            .map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    fn take_rx(&self) -> Option<mpsc::Receiver<Pending>> {
+        self.rx.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+/// Queued rows and bytes per election as last read, the hub-wide byte cap and the low-disk
+/// flag: what the API checks before it reads a body. The enqueue transaction is authoritative.
+#[derive(Default)]
+pub struct QueueGauge {
+    per: Mutex<HashMap<ElectionId, (u64, u64)>>,
+    total: AtomicU64,
+    total_cap: AtomicU64,
+    /// False until the free space was read, and after a failed read: `total_cap` is then unset.
+    disk_read: AtomicBool,
+    low_disk: AtomicBool,
+}
+
+impl QueueGauge {
+    fn per(&self) -> std::sync::MutexGuard<'_, HashMap<ElectionId, (u64, u64)>> {
+        self.per.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Replaces the counts with `totals` (`store::queue_totals`).
+    pub fn set(&self, totals: Vec<(ElectionId, u64, u64)>) {
+        let total = totals.iter().fold(0u64, |a, t| a.saturating_add(t.2));
+        *self.per() = totals.into_iter().map(|(e, n, b)| (e, (n, b))).collect();
+        self.total.store(total, Ordering::SeqCst);
+    }
+
+    /// The hub-wide byte cap: from the last free-space read, else `configured`, else none.
+    pub fn hub_cap(&self, configured: Option<u64>) -> u64 {
+        if self.low_disk.load(Ordering::SeqCst) {
+            0
+        } else if self.disk_read.load(Ordering::SeqCst) {
+            self.total_cap.load(Ordering::SeqCst)
+        } else {
+            configured.unwrap_or(u64::MAX)
+        }
+    }
+
+    /// The caps of the enqueue transaction.
+    pub fn limits(&self, app: &AppState) -> QueueLimits {
+        let c = &app.config;
+        QueueLimits {
+            rows: c.max_queued_ballots,
+            bytes: c.max_queued_bytes,
+            total_bytes: self.hub_cap(c.max_queue_bytes_total),
+            per_voter: c.max_queued_per_voter,
+        }
+    }
+
+    /// `Busy` unless the election's queue has room for `count` more envelopes and one more byte,
+    /// and the hub's for one more byte.
+    pub fn check(&self, app: &AppState, eid: &ElectionId, count: u64) -> Result<(), ApiError> {
+        let limits = self.limits(app);
+        let (rows, bytes) = self.per().get(eid).copied().unwrap_or((0, 0));
+        if rows.saturating_add(count) > limits.rows || bytes >= limits.bytes {
+            return Err(api_error(
+                ErrorCode::Busy,
+                "the election's ingest queue is full",
+            ));
+        }
+        if self.total.load(Ordering::SeqCst) >= limits.total_bytes {
+            return Err(api_error(ErrorCode::Busy, "the hub's ingest queue is full"));
+        }
+        Ok(())
+    }
+
+    /// True while an election's queue or the hub's is at one of `limits`.
+    fn at_cap(&self, limits: &QueueLimits) -> bool {
+        self.total.load(Ordering::SeqCst) >= limits.total_bytes
+            || (self.per().values()).any(|(n, b)| *n >= limits.rows || *b >= limits.bytes)
+    }
+
+    /// Recomputes the hub-wide cap from `free` bytes on the data directory's filesystem; with
+    /// `None` (not read) the cap falls back to `configured`, or none.
+    pub fn set_disk(&self, configured: Option<u64>, free: Option<u64>) {
+        let Some(free) = free else {
+            tracing::error!(
+                "free space of the data directory not read: the hub-wide queue cap is {}",
+                configured.map_or("off".to_string(), |c| format!("{c} bytes"))
+            );
+            self.low_disk.store(false, Ordering::SeqCst);
+            self.disk_read.store(false, Ordering::SeqCst);
+            return;
+        };
+        let low = free < MIN_FREE_BYTES;
+        if low {
+            tracing::error!(
+                free,
+                "under 2 GiB free on the hub's data directory: every submission is Busy"
+            );
+        }
+        self.low_disk.store(low, Ordering::SeqCst);
+        let cap = configured.unwrap_or_else(|| {
+            let queued = self.total.load(Ordering::SeqCst);
+            free.saturating_add(queued) / 5 * 4
+        });
+        self.total_cap.store(cap, Ordering::SeqCst);
+        self.disk_read.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The group commits since the last summary: how many, their rows, and each one's wait for the
+/// writer mutex (ms), which says whether the single writer is the bottleneck.
+#[derive(Default)]
+struct WriterStats {
+    groups: u64,
+    rows: u64,
+    waits_ms: Vec<u64>,
+}
+
+impl WriterStats {
+    fn note(&mut self, rows: usize, wait: Duration) {
+        self.groups = self.groups.saturating_add(1);
+        self.rows = self.rows.saturating_add(rows as u64);
+        self.waits_ms
+            .push(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    /// `(groups, rows, wait p95, wait max)` since the last call, which starts a new period.
+    fn take(&mut self) -> (u64, u64, u64, u64) {
+        let mut w = std::mem::take(&mut self.waits_ms);
+        w.sort_unstable();
+        let p95 = match w.len() {
+            0 => 0,
+            n => w.get((n * 95).div_ceil(100) - 1).copied().unwrap_or(0),
+        };
+        let out = (self.groups, self.rows, p95, w.last().copied().unwrap_or(0));
+        (self.groups, self.rows) = (0, 0);
+        out
+    }
+}
+
+/// Free bytes available to the hub on the filesystem of `dir`.
+pub fn free_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
+    let s = rustix::fs::statvfs(dir)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+/// Reads the queue totals into the gauge.
+pub async fn refresh(app: &AppState) {
+    match app.db.query(store::queue_totals).await {
+        Ok(t) => app.gauge.set(t),
+        Err(e) => tracing::warn!(error = %e, "queue totals not read"),
+    }
+}
+
+/// Reads the free space of the data directory into the gauge.
+pub(crate) async fn read_disk(app: &AppState) {
+    let dir = app.config.data_dir.clone();
+    let free = match tokio::task::spawn_blocking(move || free_bytes(&dir)).await {
+        Ok(Ok(free)) => Some(free),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "free space of the data directory not read");
+            None
+        }
+        Err(_) => None,
+    };
+    app.gauge.set_disk(app.config.max_queue_bytes_total, free);
+}
+
+/// The writer task: group commits until the hub stops, the free-space check, the gauge re-read
+/// while a queue is at a cap, and a summary of the group commits once a minute.
+pub(crate) async fn run(app: AppState) {
+    let Some(mut rx) = app.ingest.take_rx() else {
+        return;
+    };
+    refresh(&app).await;
+    let mut disk = tokio::time::interval(DISK_PERIOD);
+    let mut full = tokio::time::interval(FULL_REFRESH);
+    let mut report = tokio::time::interval(STATS_PERIOD);
+    report.reset();
+    let mut stats = WriterStats::default();
+    loop {
+        let first = tokio::select! {
+            biased;
+            _ = app.dead.wait() => return,
+            _ = disk.tick() => {
+                read_disk(&app).await;
+                continue;
+            }
+            _ = full.tick() => {
+                if app.gauge.at_cap(&app.gauge.limits(&app)) {
+                    refresh(&app).await;
+                }
+                continue;
+            }
+            _ = report.tick() => {
+                let (groups, rows, p95, max) = stats.take();
+                tracing::info!(
+                    enqueue_groups = groups,
+                    enqueue_rows = rows,
+                    writer_wait_ms_p95 = p95,
+                    writer_wait_ms_max = max,
+                    "enqueue writer over the last minute (one group is one fsynced transaction)"
+                );
+                continue;
+            }
+            p = rx.recv() => match p {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let mut group = vec![first];
+        let deadline = tokio::time::Instant::now() + GROUP_WAIT;
+        let size = |g: &[Pending]| {
+            g.iter().fold((0usize, 0usize), |(n, b), p| {
+                let bytes = p.job.rows.iter().fold(0usize, |a, r| {
+                    a.saturating_add(wardens_protocol::wire::envelope_bytes(&r.envelope))
+                });
+                (n.saturating_add(p.job.rows.len()), b.saturating_add(bytes))
+            })
+        };
+        loop {
+            let (n, b) = size(&group);
+            if n >= GROUP_ROWS || b >= GROUP_BYTES {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(p)) => group.push(p),
+                _ => break,
+            }
+        }
+        commit_group(&app, group, &mut stats).await;
+    }
+}
+
+async fn commit_group(app: &AppState, group: Vec<Pending>, stats: &mut WriterStats) {
+    let (jobs, replies): (Vec<EnqueueJob>, Vec<_>) =
+        group.into_iter().map(|p| (p.job, p.reply)).unzip();
+    let eids: Vec<ElectionId> = jobs.iter().map(|j| j.eid).collect();
+    let rows = jobs.iter().map(|j| j.rows.len()).sum();
+    let limits = app.gauge.limits(app);
+    let asked = std::time::Instant::now();
+    let r = app
+        .db
+        .write(move |c| {
+            let waited = asked.elapsed();
+            let outs = store::enqueue_each(c, &jobs, now_ms(), limits);
+            Ok((outs, store::queue_totals(c), waited))
+        })
+        .await;
+    let outs = match r {
+        Ok((outs, totals, waited)) => {
+            stats.note(rows, waited);
+            match totals {
+                Ok(t) => app.gauge.set(t),
+                Err(e) => tracing::warn!(error = %e, "queue totals not read"),
+            }
+            outs
+        }
+        Err(e) => {
+            if !app.dead.is_dead() {
+                tracing::error!(error = %e, "enqueue failed");
+            }
+            for reply in replies {
+                let _ = reply.send(Err(ApiError::from(&e)));
+            }
+            return;
+        }
+    };
+    for ((eid, out), reply) in eids.iter().zip(outs).zip(replies) {
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                if !app.dead.is_dead() {
+                    tracing::error!(error = %e, "enqueue failed");
+                }
+                let _ = reply.send(Err(ApiError::from(&crate::error::HubError::from(e))));
+                continue;
+            }
+        };
+        let queued = matches!(&out, Enqueued::Done(o)
+            if o.iter().any(|x| matches!(x, SubmitOutcome::Queued { .. })));
+        if queued && let Some(h) = app.worker(eid) {
+            h.queued.notify_one();
+        }
+        let _ = reply.send(Ok(out));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Until the free space is read, and after a failed read, the hub-wide cap is the configured
+    /// one or none: a missing read never makes every submission `Busy`.
+    #[test]
+    fn the_hub_cap_falls_back_when_the_free_space_is_not_read() {
+        let g = QueueGauge::default();
+        assert_eq!(g.hub_cap(None), u64::MAX);
+        assert_eq!(g.hub_cap(Some(7 << 30)), 7 << 30);
+        g.set_disk(None, Some(10 << 30));
+        assert_eq!(g.hub_cap(None), 8 << 30);
+        g.set_disk(None, None);
+        assert_eq!(g.hub_cap(None), u64::MAX);
+        g.set_disk(Some(5), None);
+        assert_eq!(g.hub_cap(Some(5)), 5);
+        g.set_disk(None, Some(1 << 30));
+        assert_eq!(g.hub_cap(None), 0, "under the 2 GiB floor");
+    }
+
+    /// The free space is read often enough that bulk senders cannot write the 2 GiB floor
+    /// between two reads at the queue's rates.
+    #[test]
+    fn the_free_space_is_read_every_five_seconds() {
+        assert!(DISK_PERIOD <= Duration::from_secs(5), "{DISK_PERIOD:?}");
+    }
+
+    /// The writer summary: groups, rows and the p95 and max wait of the period, then a new period.
+    #[test]
+    fn the_writer_summary_reports_waits_per_period() {
+        let mut s = WriterStats::default();
+        assert_eq!(s.take(), (0, 0, 0, 0));
+        for ms in 1..=100u64 {
+            s.note(3, Duration::from_millis(ms));
+        }
+        assert_eq!(s.take(), (100, 300, 95, 100));
+        s.note(1, Duration::from_millis(4));
+        assert_eq!(s.take(), (1, 1, 4, 4));
+    }
+}

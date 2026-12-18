@@ -206,12 +206,12 @@ impl StateCounts {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     /// The hub-warden session protocol version.
-    #[schema(example = 10)]
+    #[schema(example = 11)]
     pub protocol_version: u16,
     /// The ballot envelope format version.
     #[schema(example = 2)]
     pub envelope_version: u8,
-    #[schema(example = 17)]
+    #[schema(example = 18)]
     pub hub_schema_version: u32,
     /// This hub has a ballot validator, so it serves verified elections only.
     pub verified: bool,
@@ -446,6 +446,11 @@ pub struct ElectionDetail {
     pub manifest_head: Option<Hex32>,
     /// Packages held in quarantine now (verified elections).
     pub quarantined_count: u64,
+    /// Packages in the ingest queue now, offered ones included.
+    pub queued_count: u64,
+    /// Age of the oldest of them, in milliseconds; `null` when none is queued.
+    #[schema(required = true)]
+    pub oldest_queued_age_ms: Option<u64>,
     /// `null` before the exclusion set exists.
     #[schema(required = true)]
     pub excluded_count: Option<u64>,
@@ -603,6 +608,26 @@ pub struct RejectedBallot {
     pub complaint_proof_digest: Option<Hex32>,
 }
 
+/// A package in the election's ingest queue, not logged yet.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedBallot {
+    /// At most this many packages of the election are queued before it.
+    pub position: u64,
+    /// When the hub queued it.
+    pub since: Time,
+}
+
+/// A package taken out of the ingest queue without being logged.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusedBallot {
+    /// The `AdmissionError` name, `ElectionClosed` or `CustodyRefused` say.
+    #[schema(example = "ElectionClosed")]
+    pub reason: String,
+    pub at: Time,
+}
+
 /// `GET /elections/{electionId}/ballots/{pkgDigest}`: what became of a receipt, as the hub
 /// reports it.
 #[derive(Debug, Serialize, ToSchema)]
@@ -612,7 +637,9 @@ pub enum BallotStatus {
     /// Held in quarantine (verified elections); nothing more is served.
     Quarantined,
     Rejected(RejectedBallot),
-    /// Not a package this election logged, holds or rejected.
+    Queued(QueuedBallot),
+    Refused(RefusedBallot),
+    /// Not a package this election logged, holds, rejected, queues or refused.
     Unknown,
 }
 

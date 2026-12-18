@@ -29,6 +29,10 @@ specifies how it works.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
 - Custody: wardens store and sign for every batch, each with only its own ciphertext of each
   package (the log is public and holds none), and a restarted warden catches up and checks.
+- Ingest queue: the hub answers a submission once it checked and stored the ballot (202 with one
+  outcome per envelope), forms batches from its durable queue whatever the clients send, and
+  clients follow each ballot to `logged`, certified from the batch's digests, or `refused`
+  ([Ingest queue](SPEC.md#65-ingest-queue)).
 - Public explorer: a JSON API on the hub, a [web explorer](#explorer) that re-checks elections and
   receipts in the browser, a [TypeScript SDK](#typescript-sdk) and a [CLI verifier](#cli).
 
@@ -132,8 +136,12 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A new release
 refuses an old database, so start it from a new data directory, and never replace a warden while
 an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)). The one
-exception is a hub database of schema 16, which this hub migrates to 17 on start; stop the hub
-and copy `hub.db` first, since the previous release cannot open the migrated file.
+exception is a hub database of schema 16 or 17, which this hub migrates to 18 on start. The
+previous release cannot open schema 18: to go back, stop the hub once its ingest queue is empty
+and run `wardens-hub --downgrade-schema 17 --data-dir ...`, which refuses a queue with rows. The
+hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
+election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
+`end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
@@ -247,8 +255,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::params::CensusEntry;
 use wardens_sdk::{
-    ElectionSpec, HubClient, Organizer, RetryPolicy, Sequencer, Voter, fetch_verified_key_set,
-    load_trusted_wardens, verify_election,
+    ElectionSpec, Fate, HubClient, Organizer, RetryPolicy, Sequencer, Voter,
+    fetch_verified_key_set, load_trusted_wardens, verify_election,
 };
 
 async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -268,11 +276,15 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
     let id = organizer.create_election(spec, census, &trusted).await?.election_id;
     organizer.wait_ready(&id, &trusted, Duration::from_secs(60)).await?;
 
-    // Voter: check the key set against the local trusted list, build and submit a ballot.
+    // Voter: check the key set against the local trusted list, build and queue a ballot, then
+    // wait until it is logged and certified.
     let keys = fetch_verified_key_set(&client, &id, &trusted).await?;
     let ballot = voter.build_ballot(&keys, &[1, 0])?;
     let sequencer = Sequencer::new(client.clone(), trusted.clone());
-    sequencer.submit_batch(&keys, vec![ballot], RetryPolicy::default()).await?;
+    let fates = sequencer
+        .submit_and_wait(&keys, vec![ballot], RetryPolicy::default(), Duration::from_secs(60))
+        .await?;
+    assert!(matches!(fates[0], Fate::Logged { .. }));
 
     // Close, wait for the tally, then audit it as anyone could.
     organizer.close(&id).await?;
@@ -285,8 +297,9 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
 
 A voter that submits its own ballot can call `voter.cast(&client, &keys, &[1, 0])` (or
 `cast_ballot` with its own builder, as a verified voter does): the hub refuses a ballot cast before
-the voter's latest logged or held one (`CastAtBehind { min }`, a device clock behind the earlier
-ballot), and these sign it once more at `max(clock, min)` and submit it. A sequencer cannot re-sign;
+the voter's latest logged, held or queued one (`CastAtBehind { min }`, a device clock behind the
+earlier ballot), and these sign it once more at `max(clock, min)` and submit it. Both return once
+the hub stored the ballot (`Cast`); `wait_logged` follows it until it is logged and certified. A sequencer cannot re-sign;
 it returns the refusal, and `SdkError::cast_at_behind` reads the bound.
 
 Verified elections use `verify_verified_election` and, for a voter's receipt,
