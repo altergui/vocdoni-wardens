@@ -389,6 +389,23 @@ struct Worker {
     running: Option<CommitmentSums>,
 }
 
+/// Counts one offer in `AppInner::offers_in_flight` from its push to its commit or failure; any
+/// return, error or cancellation of the offer drops it.
+struct Offering(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Offering {
+    fn new(n: &Arc<std::sync::atomic::AtomicUsize>) -> Offering {
+        n.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Offering(n.clone())
+    }
+}
+
+impl Drop for Offering {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// The rows of the next queue batch: those offered before, in order, or a window of queued
 /// rows with the count of queued rows.
 enum Pick {
@@ -785,6 +802,7 @@ impl Worker {
             *b ^= 1;
             *d = wardens_protocol::package::pkg_digest(&e.package);
         }
+        let _offering = Offering::new(&self.app.offers_in_flight);
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
         let mut spent = std::collections::BTreeSet::new();
         loop {
@@ -3581,6 +3599,22 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_cancelled_offer_gives_its_count_back() {
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held = n.clone();
+        let offer = tokio::spawn(async move {
+            let _offering = super::Offering::new(&held);
+            std::future::pending::<()>().await;
+        });
+        while n.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        offer.abort();
+        let _ = offer.await;
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     use super::*;
     use std::time::Duration;
 

@@ -25,6 +25,7 @@ pub mod registry;
 pub mod retention;
 pub mod scheduler;
 pub mod sessions;
+pub mod startup;
 pub mod store;
 pub mod tally;
 pub mod worker;
@@ -86,16 +87,17 @@ where
 
 /// The dead flag: set by `kill`, `shutdown` and crash points. Every ws handler, worker and the
 /// scheduler select on it; the store refuses writes once it is set.
+#[derive(Clone)]
 pub struct Dead {
     flag: Arc<AtomicBool>,
-    tx: watch::Sender<bool>,
+    tx: Arc<watch::Sender<bool>>,
 }
 
 impl Dead {
     fn new() -> Dead {
         Dead {
             flag: Arc::new(AtomicBool::new(false)),
-            tx: watch::channel(false).0,
+            tx: Arc::new(watch::channel(false).0),
         }
     }
 
@@ -155,6 +157,8 @@ pub struct AppInner {
     pub metrics: metrics::Metrics,
     /// Woken after each terminal transaction: the purge starts at once (SPEC.md "Retention").
     pub purge_wake: tokio::sync::Notify,
+    /// Elections with a batch offered or being committed; the vacuum waits while any is.
+    pub(crate) offers_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -286,9 +290,35 @@ pub fn create_data_dir(data_dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Binds `config.listen` (port 0 allowed), opens the DB, resumes every non-terminal
-/// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
+/// [`start`], then waits until the hub is ready.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
+    start(config).await?.ready().await
+}
+
+/// A hub that listens and answers `/v1/health` while it opens, migrates and sweeps its store
+/// and resumes its elections; every other route answers `Unavailable` meanwhile.
+pub struct Starting {
+    pub addr: SocketAddr,
+    progress: startup::Progress,
+    task: JoinHandle<Result<HubHandle, HubError>>,
+}
+
+impl Starting {
+    /// What the start-up is doing now, as `/v1/health` reports it.
+    pub fn progress(&self) -> startup::Step {
+        self.progress.snapshot()
+    }
+
+    /// The running hub, once every route is served.
+    pub async fn ready(self) -> Result<HubHandle, HubError> {
+        self.task.await.map_err(|e| HubError::Join(e.to_string()))?
+    }
+}
+
+/// Checks the config, takes the data directory's lock and binds `config.listen` (port 0 allowed),
+/// serving the start-up's health at once (SPEC.md "Signals, timeouts and versions"); its own task
+/// then opens the DB, resumes every non-terminal election and serves every route.
+pub async fn start(config: HubConfig) -> Result<Starting, HubError> {
     // Wardens refuse larger custody offers, so a larger limit would only produce failed batches.
     if config.max_batch == 0 || config.max_batch > wardens_protocol::wire::MAX_BATCH_PACKAGES {
         return Err(HubError::Config(format!(
@@ -328,7 +358,96 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     })?;
     let lock = store::lock_data_dir(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let addr = listener.local_addr()?;
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    let mut progress = startup::Progress::default();
+    #[cfg(feature = "test-hooks")]
+    {
+        progress.migration_delay = config.migration_delay;
+    }
+    let gate = startup::Gate::new(progress.clone(), cors.clone(), write_cors.clone());
+    let ready = gate.ready.clone();
     let dead = Dead::new();
+    let stop = dead.clone();
+    let serve = tokio::spawn(async move {
+        let r = axum::serve(listener, gate.router())
+            .with_graceful_shutdown(async move { stop.wait().await })
+            .await;
+        if let Err(e) = r {
+            tracing::error!(error = %e, "http server failed");
+        }
+    });
+    tracing::info!(%addr, "hub listening; starting");
+    let logger = tokio::spawn(startup::log_progress(progress.clone()));
+    let opened = Opened {
+        config,
+        registry,
+        organizers,
+        dead: dead.clone(),
+        progress: progress.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let r = finish_start(opened, cors, write_cors, &ready).await;
+        logger.abort();
+        match r {
+            Ok((app, scheduler)) => {
+                tracing::info!(%addr, "hub ready");
+                Ok(HubHandle {
+                    addr,
+                    app,
+                    serve: Some(serve),
+                    scheduler: Some(scheduler),
+                    _lock: lock,
+                })
+            }
+            Err(e) => {
+                dead.set();
+                // A client stalled in a request must not keep the error (and the lock) back.
+                let abort = serve.abort_handle();
+                if tokio::time::timeout(FAILED_START_DRAIN, serve)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
+                Err(e)
+            }
+        }
+    });
+    Ok(Starting {
+        addr,
+        progress,
+        task,
+    })
+}
+
+/// Longest wait for open requests to finish after a failed start-up.
+pub const FAILED_START_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What [`start`] hands to the start-up task.
+struct Opened {
+    config: HubConfig,
+    registry: Registry,
+    organizers: Option<std::collections::HashSet<Vec<u8>>>,
+    dead: Dead,
+    progress: startup::Progress,
+}
+
+/// Opens (and migrates) the store, resumes the elections, then installs the router in `ready`.
+async fn finish_start(
+    opened: Opened,
+    cors: Option<tower_http::cors::CorsLayer>,
+    write_cors: Option<tower_http::cors::CorsLayer>,
+    ready: &std::sync::OnceLock<axum::Router>,
+) -> Result<(AppState, JoinHandle<()>), HubError> {
+    let Opened {
+        config,
+        registry,
+        organizers,
+        dead,
+        progress,
+    } = opened;
     let path = config.db_path();
     let rows: Vec<_> = config
         .wardens
@@ -346,8 +465,9 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let explorer_delay = config.explorer_query_delay;
     let wal = Arc::new(store::WalWatch::default());
     let watch = wal.clone();
+    let opening = progress.clone();
     let (conn, readers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
-        let mut conn = store::open(&path)?;
+        let mut conn = store::open_reporting(&path, &opening)?;
         conn.busy_timeout(store::WRITER_BUSY_TIMEOUT)?;
         store::install_wal_hook(&mut conn, watch)?;
         let checkpointer = store::open_checkpointer(&path)?;
@@ -363,8 +483,6 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
     let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let addr = listener.local_addr()?;
     let validator = config
         .validator
         .clone()
@@ -385,6 +503,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         gauge: Default::default(),
         metrics: Default::default(),
         purge_wake: tokio::sync::Notify::new(),
+        offers_in_flight: Default::default(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
@@ -411,13 +530,14 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         #[cfg(feature = "test-hooks")]
         tampered_served: std::sync::atomic::AtomicU64::new(0),
     }));
-    // Register every recovered worker before the server accepts a session: a warden that
+    // Register every recovered worker before the router serves a session: a warden that
     // connects is then announced to its elections (`notify_connected`), so a `KeyCeremony`
     // election resends its key request instead of waiting for a reconnect.
     #[cfg(feature = "test-hooks")]
     if let Some(d) = app.config.recovery_delay {
         tokio::time::sleep(d).await;
     }
+    progress.step(startup::Phase::Starting, "reading the ingest queue", None);
     // The queue caps hold from the first request on.
     ingest::refresh(&app).await;
     ingest::read_disk(&app).await;
@@ -425,31 +545,18 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     app.track(tokio::spawn(metrics_minutes(app.clone())));
     app.track(tokio::spawn(checkpoints(app.clone(), checkpointer)));
     let eids = app.db.read(store::non_terminal_elections).await?;
-    for eid in eids {
+    let total = u64::try_from(eids.len()).unwrap_or(u64::MAX);
+    progress.step(startup::Phase::Starting, "resuming elections", Some(total));
+    for (n, eid) in (1u64..).zip(eids) {
         let h = spawn_worker(app.clone(), eid);
         let _ = h.cmds.try_send(ElectionCmd::Tick);
+        progress.done(n);
     }
-    let router = api::router(app.clone(), cors, write_cors);
-    let signal_app = app.clone();
-    let serve = tokio::spawn(async move {
-        let r = axum::serve(listener, router)
-            .with_graceful_shutdown(async move { signal_app.dead.wait().await })
-            .await;
-        if let Err(e) = r {
-            tracing::error!(error = %e, "http server failed");
-        }
-    });
+    let _ = ready.set(api::router(app.clone(), cors, write_cors));
     let scheduler = tokio::spawn(scheduler::run(app.clone()));
     // After the server: a start-up purge never delays serving.
     app.track(tokio::spawn(retention::run(app.clone())));
-    tracing::info!(%addr, "hub listening");
-    Ok(HubHandle {
-        addr,
-        app,
-        serve: Some(serve),
-        scheduler: Some(scheduler),
-        _lock: lock,
-    })
+    Ok((app, scheduler))
 }
 
 /// The checkpoint task (SPEC.md "Ingest queue", Storage): every 100 ms, a PASSIVE checkpoint on
@@ -600,6 +707,18 @@ impl HubHandle {
     #[cfg(feature = "test-hooks")]
     pub fn worker_steps(&self, eid: &ElectionId) -> Option<u64> {
         self.app.worker(eid).map(|h| h.stats().steps)
+    }
+
+    /// Elections with a batch offered or being committed (the vacuum waits for none).
+    #[cfg(feature = "test-hooks")]
+    pub fn offers_in_flight(&self) -> usize {
+        self.app.offers_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Starts a purge and vacuum pass now, as a terminal transaction does.
+    #[cfg(feature = "test-hooks")]
+    pub fn wake_purge(&self) {
+        self.app.purge_wake.notify_one();
     }
 
     /// How many tampered catch-up ciphertext answers this hub served.

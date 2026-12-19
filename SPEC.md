@@ -849,9 +849,12 @@ What a warden does when it comes back:
 
 - It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
   100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
-  A poll that cannot reach the hub is logged at `debug` for the first five in a row of an
-  election, then at `warn` on the sixth and every 20th after; an election whose seed is
-  destroyed is never polled.
+  A poll, catch-up or ciphertext repair that gets no answer from the hub (no connection, a
+  failed send or read, no session), or its `Unavailable` while it starts or stops, is logged at
+  `warn` once per outage, on its first failure whatever the election, then at `debug`; the first
+  answer after it logs `hub reachable again after <s>s` at `info`. An answer the warden cannot
+  use (another status, too large, not decodable) is logged at `warn` each time. An election whose seed is destroyed is
+  never polled.
 - During voting it catches up. It asks for the log entries after its own
   (`GET /v1/elections/{id}/log?from=<local count>`) and downloads the batches it missed from the
   hub (the public form), and before storing anything it checks the key set, the chain of log heads
@@ -2462,7 +2465,16 @@ for wardens and SDK clients.
 ### 13.2 Signals, timeouts and versions
 
 Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, requests get 503
-`Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
+`Unavailable` with `Retry-After: 1`, which the SDK retries. The hub listens before it opens
+hub.db: until its store is open, migrated and swept and its elections are resumed,
+`GET /v1/health` answers 200 with `{"status":"starting"|"migrating","step":...,"secs":...}`,
+plus `done` and `total` rows where the step knows them (the schema DDL does not, moving envelopes
+into bodies does), and every other route, a warden's session included, answers the same 503
+`Unavailable`, which wardens retry like any refused session. Each route keeps the CORS policy
+it has once ready: the read or the write origins, none for the session. A ready hub answers
+`{"status":"ok"}`. Meanwhile the hub logs the step at `info` every 10 s with its rows done, rate
+and time left. A start-up that fails stops listening, waits at most 5 s for open requests and
+exits non-zero with its own error, its data directory unlocked. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
 `--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
 `--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
@@ -2512,7 +2524,9 @@ zeroed), a WAL checkpoint and a progress line after each; a cut upgrade goes on 
 next start, and an upgrade with envelopes to move is refused, the file unchanged, with less than
 2 GiB plus 64 MiB free. `wardens-hub --data-dir <dir> --check-upgrade` prints what a start would
 do (the version, the queued and held envelopes and bytes to move, the free space and what is
-needed) without changing the file, and exits non-zero if the start would refuse it. Logged packages stay inline. No other table changes, and a failure leaves
+needed) without changing the file, and exits non-zero if the start would refuse it. Run it
+before a rollout; a long migration keeps the health route up (`migrating`), so a deploy whose
+health check accepts any 200 does not stop the hub half way. Logged packages stay inline. No other table changes, and a failure leaves
 the file as it was. An older binary refuses a newer file; `wardens-hub --data-dir <dir>
 --downgrade-schema 19` takes a version 20 file back to 19 ([Ingest queue](#65-ingest-queue)),
 `--downgrade-schema 18` a version 19 file to 18 (what a purge deleted stays deleted), and
@@ -2838,9 +2852,14 @@ and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_repor
 again or signing a second, different message. A destroyed election is at no manifest: a
 `TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
 binds a manifest or signs a report over an empty log. The warden then gives the space back by
-`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL;
-each pass does so while the free list is not empty, so a stop between a purge and its vacuum
-loses nothing.
+paced `incremental_vacuum` steps and truncates its WAL; each pass does so while the free list is
+not empty, so a stop between a purge and its vacuum loses nothing. The pace
+(`wardens_protocol::vacuum`) holds each step near 100 ms: the first frees 256 pages, a step that
+held the database over 100 ms halves the next and one under 25 ms doubles it, within 16 to 8,192
+pages. After each step the vacuum pauses as long as the step took. A pass lasts at most 5 s and
+ends at once while a custody offer or commit is being handled; the purge task runs the next pass
+1 s later (at once after a destruction), purging first, so an election destroyed meanwhile is not
+held up. One `info` line per run gives the pages freed, the steps and the total and longest hold.
 The session forgets the election's entries when its worker is released and when it is purged.
 After the purge a warden holds no ballot data of the election, and no longer re-derives the log
 head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
@@ -2861,9 +2880,10 @@ the `ballot_bodies` they reference, `log_voters`, `log_proofs` (ballot proofs), 
 with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
 `partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
 `wardens` and `warden_seen` are not per election. The last transaction sets
-`elections.purged_at`; `incremental_vacuum` steps of at most 16 MiB, each its own writer job
-(one over 1 s is logged), then a WAL truncate give the space back, on every pass while the free
-list is not empty. The time of every terminal
+`elections.purged_at`; `incremental_vacuum` steps at the warden's pace and in the same bounded
+passes, each step its own writer job (its hold counts the forced WAL checkpoint that may follow
+it) and none while an election has a batch offered or being committed, then a WAL truncate give the space back, on every pass while the free list is not
+empty. The time of every terminal
 transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
 each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
 are created with incremental auto-vacuum; an older one is switched once, offline, with no

@@ -2,12 +2,12 @@
 //! migrates in place with its live seeds usable; `vacuum` switches an existing file to
 //! incremental auto-vacuum, refused while an election holds a seed; every seed-destruction path
 //! ends in a purge that leaves only the minimal record, in bounded, resumable transactions; an
-//! unreachable hub is logged quietly at first.
+//! unreachable hub is logged at `warn` once per outage.
 mod common;
 
 use common::*;
 use rusqlite::params;
-use wardens_node::reconcile::FailureStreak;
+use wardens_node::reconcile::{FailureStreak, HubReach};
 use wardens_node::store::{self, AUTO_VACUUM_INCREMENTAL, NODE_SCHEMA_VERSION, StoreError};
 use wardens_protocol::ElectionId;
 use wardens_protocol::state::{ElectionState, FailReason};
@@ -360,10 +360,58 @@ async fn the_purge_gives_the_space_back() {
 }
 
 #[test]
-fn an_unreachable_hub_warns_on_the_sixth_failure_and_every_twentieth_after() {
-    let mut s = FailureStreak::default();
-    let warned: Vec<u32> = (1..=50u32).filter(|_| s.note()).collect();
-    assert_eq!(warned, vec![6, 26, 46]);
+fn an_outage_warns_once_and_logs_its_end_once() {
+    let r = HubReach::default();
+    assert_eq!(r.reached(), None, "a reached hub ends no outage");
+    let warned: Vec<u32> = (1..=50u32).filter(|_| r.failed()).collect();
+    assert_eq!(warned, vec![1], "only the first failure of an outage warns");
+    assert!(r.reached().is_some(), "the first answer ends the outage");
+    assert_eq!(r.reached(), None);
+    assert!(r.failed(), "a new outage warns again");
+    assert_eq!(r.outages(), 2);
+}
+
+/// A hub that answers, even with a status or body the warden cannot use, is not an outage: such
+/// failures stay at `warn` each time.
+#[tokio::test]
+async fn a_bad_answer_is_not_an_outage() {
+    let mut h = Harness::new(
+        "reconcile_bad_answer",
+        election(&[0, 1, 2], 2, 2, 1, 3, 101),
+    );
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.bad_answer = true);
+    for _ in 0..3 {
+        h.node.reconcile_hinted(&eid, None).await;
+    }
+    assert_eq!(h.node.hub_outages(), 0);
+    h.hub
+        .with(|s| (s.bad_answer, s.unreachable) = (false, true));
+    h.node.reconcile_hinted(&eid, None).await;
+    assert_eq!(h.node.hub_outages(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_warns_once_per_outage_whatever_the_failures() {
+    let mut h = Harness::new("reconcile_outage", election(&[0, 1, 2], 2, 2, 1, 3, 98));
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.unreachable = true);
+    for _ in 0..7 {
+        h.node.reconcile_hinted(&eid, None).await;
+        h.node.reconcile_all().await;
+    }
+    assert_eq!(h.node.hub_outages(), 1);
+    h.hub.with(|s| s.unreachable = false);
+    h.node.reconcile_hinted(&eid, None).await;
+    h.hub.with(|s| s.unreachable = true);
+    h.node.reconcile_hinted(&eid, None).await;
+    assert_eq!(
+        h.node.hub_outages(),
+        2,
+        "an answer between failures starts a new outage"
+    );
 }
 
 #[tokio::test]
@@ -386,6 +434,85 @@ async fn reconcile_counts_transport_failures_and_never_polls_a_destroyed_electio
     h.hub.with(|s| s.unreachable = true);
     h.node.reconcile_counted(&eid, None, &mut streak).await;
     assert_eq!(streak.0, 0, "a destroyed election is not polled");
+}
+
+/// SPEC.md "Retention": vacuum steps that hold the database 1 ms per page shrink until they fit
+/// the 100 ms budget, and none starts while a custody offer is handled.
+#[cfg(feature = "test-hooks")]
+mod paced_vacuum {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::*;
+    use wardens_node::InFlightOffer;
+    use wardens_node::hooks::NodeHooks;
+    use wardens_protocol::vacuum::{FIRST_PAGES, HOLD_BUDGET};
+
+    fn slow_steps(name: &str, seed: u64) -> (Harness, Arc<Mutex<Vec<i64>>>) {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, seed));
+        synthetic(&h.db(), [0x53; 32], 300);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        let hooks = NodeHooks {
+            slow_vacuum_step: Some(Arc::new(move |pages| {
+                seen.lock().unwrap().push(pages);
+                std::thread::sleep(Duration::from_millis(u64::try_from(pages).unwrap()));
+            })),
+            ..Default::default()
+        };
+        h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+        (h, sizes)
+    }
+
+    #[tokio::test]
+    async fn slow_vacuum_steps_shrink_to_the_hold_budget() {
+        let (h, sizes) = slow_steps("vacuum_paced", 99);
+        assert_eq!(h.node.purge_destroyed().unwrap(), vec![[0x53; 32]]);
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 4, "{sizes:?}");
+        assert_eq!(sizes[..2], [FIRST_PAGES, FIRST_PAGES / 2], "{sizes:?}");
+        let budget = i64::try_from(HOLD_BUDGET.as_millis()).unwrap();
+        assert!(sizes[2..].iter().all(|&n| n <= budget), "{sizes:?}");
+        assert_eq!(pragma(&h.db(), "freelist_count"), 0);
+    }
+
+    /// One purge pass on its own thread; one still running after 5 s is a failure (the offer
+    /// is dropped first, so the pass can end).
+    fn purge_within_5_s(h: &Harness, held: &mut Option<InFlightOffer>) -> Vec<ElectionId> {
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || tx.send(h.node.purge_destroyed().unwrap()));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(done) => done,
+                Err(_) => {
+                    held.take();
+                    panic!("the purge pass waited for the custody offer");
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_vacuum_defers_to_a_custody_offer_and_purges_still_run() {
+        let (h, sizes) = slow_steps("vacuum_paused", 100);
+        let mut held = Some(h.node.custody_in_flight());
+        assert_eq!(purge_within_5_s(&h, &mut held), vec![[0x53; 32]]);
+        assert!(
+            sizes.lock().unwrap().is_empty(),
+            "a step ran during the offer"
+        );
+        // An election destroyed while the vacuum waits is purged at the next pass.
+        synthetic(&h.db(), [0x54; 32], 10);
+        assert_eq!(purge_within_5_s(&h, &mut held), vec![[0x54; 32]]);
+        assert!(
+            sizes.lock().unwrap().is_empty(),
+            "a step ran during the offer"
+        );
+        held.take();
+        assert!(purge_within_5_s(&h, &mut held).is_empty());
+        assert!(!sizes.lock().unwrap().is_empty());
+        assert_eq!(pragma(&h.db(), "freelist_count"), 0);
+    }
 }
 
 /// SPEC.md "Retention": a destroyed election binds no manifest and signs no report, so its

@@ -844,6 +844,11 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(0.8 + 0.4 * r)
 }
 
+/// The reconnect delay after `cur`: doubled, at most `max`.
+fn next_backoff(cur: Duration, max: Duration) -> Duration {
+    cur.saturating_mul(2).min(max)
+}
+
 async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     let mut backoff = sh.timeouts.backoff_min;
     while !sh.is_halted() {
@@ -872,7 +877,7 @@ async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
             _ = tokio::time::sleep(jitter(backoff)) => {}
             _ = sh.halted() => break,
         }
-        backoff = (backoff * 2).min(sh.timeouts.backoff_max);
+        backoff = next_backoff(backoff, sh.timeouts.backoff_max);
     }
     sh.set_outbound(None);
 }
@@ -923,20 +928,29 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 /// Longest sleep of the purge task between passes.
 pub const PURGE_POLL: Duration = Duration::from_secs(60);
 
+/// Wait before the next pass of a vacuum cut short.
+pub const VACUUM_RETRY: Duration = Duration::from_secs(1);
+
 /// Purges destroyed elections on its own task (SPEC.md "Retention"): at start-up, after each
-/// destruction and every [`PURGE_POLL`]; then drops their session entries, whether or not
-/// they still have a worker.
+/// destruction and every [`PURGE_POLL`], or [`VACUUM_RETRY`] while a vacuum is unfinished; then
+/// drops their session entries, whether or not they still have a worker.
 async fn purge_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     loop {
         let s = sh.clone();
+        let mut wait = PURGE_POLL;
         match blocking(move || s.node.core.purge_destroyed(&|| !s.is_halted())).await {
-            Ok(done) => done.iter().for_each(|eid| sh.forget(eid)),
+            Ok((done, vacuum_left)) => {
+                done.iter().for_each(|eid| sh.forget(eid));
+                if vacuum_left {
+                    wait = VACUUM_RETRY;
+                }
+            }
             Err(NodeError::Stopped) => return,
             Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
         }
         tokio::select! {
             _ = sh.node.core.purge_wake.notified() => {}
-            _ = tokio::time::sleep(PURGE_POLL) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = sh.halted() => return,
         }
     }
@@ -1202,6 +1216,20 @@ mod tests {
         assert!(reserve(&b, 40, 100));
         assert!(!reserve(&b, 1, 100));
         assert_eq!(b.load(Ordering::Acquire), 100);
+    }
+
+    #[test]
+    fn reconnect_delays_double_up_to_the_cap_of_5_s() {
+        let t = NodeTimeouts::default();
+        assert_eq!(t.backoff_max, Duration::from_secs(5));
+        let mut d = t.backoff_min;
+        // However long the hub is away, a warden sleeps at most about 6 s between attempts.
+        for _ in 0..1000 {
+            assert!(jitter(d) <= t.backoff_max.mul_f64(1.2));
+            d = next_backoff(d, t.backoff_max);
+        }
+        assert_eq!(d, t.backoff_max);
+        assert_eq!(next_backoff(Duration::MAX, t.backoff_max), t.backoff_max);
     }
 
     #[test]

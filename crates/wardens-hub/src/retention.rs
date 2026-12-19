@@ -1,9 +1,11 @@
 //! The purge of terminal elections (SPEC.md "Retention"), on its own task: at start-up once the
 //! hub serves, after each terminal transaction and every minute. Each purge transaction and each
 //! `incremental_vacuum` step is one job of the writer, so other elections' writes go in between.
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use wardens_protocol::ElectionId;
+use wardens_protocol::vacuum::VacuumPace;
 use wardens_protocol::wire::hex32;
 
 use crate::error::HubError;
@@ -11,29 +13,42 @@ use crate::{AppState, now_ms, store};
 
 /// Longest wait between passes.
 pub const PURGE_POLL: Duration = Duration::from_secs(60);
+/// Longest vacuum pass, and the wait before the next while a vacuum is unfinished, so purges
+/// are never held up behind it.
+pub const VACUUM_PASS: Duration = Duration::from_secs(5);
+pub const VACUUM_RETRY: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run(app: AppState) {
     #[cfg(feature = "test-hooks")]
     if app.config.hold_purge {
         return;
     }
+    let mut pace = VacuumPace::default();
     loop {
-        match purge_all(&app).await {
-            Ok(_) | Err(HubError::Stopped) => {}
-            Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
-        }
+        let wait = match purge_all(&app, &mut pace).await {
+            Ok((_, false)) => VACUUM_RETRY,
+            Ok(_) | Err(HubError::Stopped) => PURGE_POLL,
+            Err(e) => {
+                tracing::warn!(error = %e, "purge failed; retrying");
+                PURGE_POLL
+            }
+        };
         tokio::select! {
             biased;
             _ = app.dead.wait() => return,
             _ = app.purge_wake.notified() => {}
-            _ = tokio::time::sleep(PURGE_POLL) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
 
-/// Purges every terminal election whose purge has not ended, then gives the space back and
-/// truncates the WAL. Returns the elections purged.
-pub async fn purge_all(app: &AppState) -> Result<Vec<ElectionId>, HubError> {
+/// Purges every terminal election whose purge has not ended, then goes on with the vacuum run
+/// `pace` and, once it ends, truncates the WAL. Returns the elections purged and whether the
+/// vacuum ended.
+pub async fn purge_all(
+    app: &AppState,
+    pace: &mut VacuumPace,
+) -> Result<(Vec<ElectionId>, bool), HubError> {
     let todo = app.db.read(store::unpurged).await?;
     for eid in &todo {
         let (eid, started, mut steps) = (*eid, Instant::now(), 1u32);
@@ -48,25 +63,56 @@ pub async fn purge_all(app: &AppState) -> Result<Vec<ElectionId>, HubError> {
         tracing::info!(election = %hex32(&eid), steps, ms, "election data purged");
     }
     // Also after a stop between a purge and its vacuum: the free list says what is left.
-    let mut freed = 0;
-    loop {
-        let started = Instant::now();
-        let pages = app.db.write(store::vacuum_step).await?;
-        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if ms > 1000 {
-            tracing::warn!(
-                pages,
-                ms,
-                "incremental vacuum step held the writer over 1 s"
-            );
-        }
-        if pages == 0 {
-            break;
-        }
-        freed += pages;
-    }
+    let Some(freed) = give_back(app, pace).await? else {
+        return Ok((todo, false));
+    };
     if (freed > 0 || !todo.is_empty()) && !app.db.write(store::truncate_wal).await? {
         tracing::debug!("WAL not truncated after a purge: a reader holds it");
     }
-    Ok(todo)
+    Ok((todo, true))
+}
+
+/// `incremental_vacuum` steps paced to a hold budget ([`VacuumPace`]), each followed by a pause
+/// as long as itself, for at most [`VACUUM_PASS`] and none while a batch is offered or committed.
+/// Returns the run's pages freed once it ends (and logs it), `None` while it goes on.
+async fn give_back(app: &AppState, pace: &mut VacuumPace) -> Result<Option<i64>, HubError> {
+    let started = Instant::now();
+    loop {
+        if app.offers_in_flight.load(Ordering::Acquire) > 0 || started.elapsed() > VACUUM_PASS {
+            return Ok(None);
+        }
+        let n = pace.pages();
+        #[cfg(feature = "test-hooks")]
+        let hook = app.config.slow_vacuum_step.clone();
+        // The hold is the writer job's run and checkpoint, not its wait in the writer's queue.
+        let (pages, held) = app
+            .db
+            .write_held(move |c| {
+                #[cfg(feature = "test-hooks")]
+                if let Some(h) = &hook {
+                    h(n);
+                }
+                store::vacuum_step(c, n)
+            })
+            .await?;
+        if pages == 0 {
+            let run = std::mem::take(pace);
+            if run.freed > 0 {
+                tracing::info!(
+                    pages = run.freed,
+                    steps = run.steps,
+                    held_ms = u64::try_from(run.held.as_millis()).unwrap_or(u64::MAX),
+                    max_hold_ms = u64::try_from(run.max_hold.as_millis()).unwrap_or(u64::MAX),
+                    "incremental vacuum gave space back"
+                );
+            }
+            return Ok(Some(run.freed));
+        }
+        let pause = pace.record(pages, held);
+        tokio::select! {
+            biased;
+            _ = app.dead.wait() => return Err(HubError::Stopped),
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
 }

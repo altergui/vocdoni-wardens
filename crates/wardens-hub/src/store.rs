@@ -573,6 +573,14 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     open_upgrading(path, MOVE_CHUNK_BYTES, None)
 }
 
+/// [`open`], reporting each migration and sweep step to `progress` (`/v1/health`).
+pub fn open_reporting(
+    path: &std::path::Path,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    open_with(path, MOVE_CHUNK_BYTES, None, progress)
+}
+
 /// [`open`], moving at most `max_chunks` chunks of `chunk` bytes into bodies (tests stop an
 /// upgrade half way with it; the next `open` finishes it).
 pub fn open_upgrading(
@@ -580,6 +588,16 @@ pub fn open_upgrading(
     chunk: u64,
     max_chunks: Option<usize>,
 ) -> Result<Connection, HubStoreError> {
+    open_with(path, chunk, max_chunks, &Default::default())
+}
+
+fn open_with(
+    path: &std::path::Path,
+    chunk: u64,
+    max_chunks: Option<usize>,
+    progress: &crate::startup::Progress,
+) -> Result<Connection, HubStoreError> {
+    use crate::startup::Phase;
     let mut conn = Connection::open(path)?;
     // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
     // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
@@ -599,6 +617,12 @@ pub fn open_upgrading(
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
     if (16..HUB_SCHEMA_VERSION).contains(&version) {
         upgrade_room(&tx, path)?;
+        // Its DDL reads every row of the tables it indexes: no row count to report.
+        progress.step(
+            Phase::Migrating,
+            format!("schema {version} to {HUB_SCHEMA_VERSION}"),
+            None,
+        );
     }
     match version {
         HUB_SCHEMA_VERSION => {}
@@ -647,7 +671,7 @@ pub fn open_upgrading(
     if queued + held > 0 {
         room_for_moves(path, queued, held)?;
     }
-    if !move_into_bodies(&mut conn, chunk, max_chunks)? {
+    if !bodies::move_reporting(&mut conn, chunk, max_chunks, progress)? {
         return Ok(conn);
     }
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
@@ -659,6 +683,11 @@ pub fn open_upgrading(
     }
     // Before anything is served: the ciphertexts of elections already terminal are deleted,
     // whatever stopped an earlier run before it did (idempotent).
+    progress.step(
+        Phase::Starting,
+        "deleting the ciphertexts of finished elections",
+        None,
+    );
     erasing(&mut conn, |tx| {
         tx.execute(
             &format!(
@@ -3655,6 +3684,9 @@ pub struct Db {
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// The writer's WAL, checked after every writer job ([`forced_restart`]).
     wal: Option<Arc<WalWatch>>,
+    /// Test hook: a forced checkpoint after a job takes this much longer.
+    #[cfg(feature = "test-hooks")]
+    checkpoint_delay: Option<std::time::Duration>,
 }
 
 impl Db {
@@ -3665,6 +3697,8 @@ impl Db {
             readers: None,
             dead,
             wal: None,
+            #[cfg(feature = "test-hooks")]
+            checkpoint_delay: None,
         }
     }
 
@@ -3690,6 +3724,15 @@ impl Db {
     pub fn with_wal(self, wal: Arc<WalWatch>) -> Db {
         Db {
             wal: Some(wal),
+            ..self
+        }
+    }
+
+    /// Test hook: each forced checkpoint after a writer job takes `d` longer.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_checkpoint_delay(self, d: std::time::Duration) -> Db {
+        Db {
+            checkpoint_delay: Some(d),
             ..self
         }
     }
@@ -3747,20 +3790,40 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
     {
+        Ok(self.write_held(f).await?.0)
+    }
+
+    /// [`Db::write`], with how long the job held the writer: from taking the connection to
+    /// after the forced checkpoint that may follow it, without the wait for the connection.
+    pub async fn write_held<T, F>(&self, f: F) -> Result<(T, std::time::Duration), HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
         let (conn, wal) = (self.conn.clone(), self.wal.clone());
         let dead = self.dead.clone();
+        #[cfg(feature = "test-hooks")]
+        let delay = self.checkpoint_delay;
         tokio::task::spawn_blocking(move || {
             let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            let started = std::time::Instant::now();
             if dead.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(HubError::Stopped);
             }
             let out = f(&mut guard).map_err(HubError::from);
-            if let Some(w) = wal
-                && let Err(e) = forced_restart(&guard, &w, WAL_POLICY)
-            {
-                tracing::warn!(error = %e, "forced WAL checkpoint failed");
+            if let Some(w) = wal {
+                match forced_restart(&guard, &w, WAL_POLICY) {
+                    Err(e) => tracing::warn!(error = %e, "forced WAL checkpoint failed"),
+                    #[cfg(feature = "test-hooks")]
+                    Ok(true) => {
+                        if let Some(d) = delay {
+                            std::thread::sleep(d);
+                        }
+                    }
+                    Ok(_) => {}
+                }
             }
-            out
+            out.map(|v| (v, started.elapsed()))
         })
         .await
         .map_err(|e| HubError::Join(e.to_string()))?

@@ -769,3 +769,103 @@ fn a_queue_in_its_close_drain_moves_into_bodies() {
         Vec::<String>::new()
     );
 }
+
+/// SPEC.md "Signals, timeouts and versions": a hub upgrading a schema 19 file listens first; its
+/// health reports each migration step, every other route and a warden's session get 503
+/// `Unavailable` with `Retry-After` until it is ready, and then the health is the usual body.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migrating_hub_answers_its_health_and_refuses_the_rest() {
+    use wardens_protocol::wire::{ApiError, ErrorCode, decode, routes};
+
+    let dir = tmpdir("migrate_listen_first");
+    let path = dir.join("hub.db");
+    let eid = v19_with_queue(&path, 3);
+    let mut cfg = hub_config(&dir, 3);
+    cfg.migration_delay = Some(std::time::Duration::from_millis(1500));
+    let starting = wardens_hub::start(cfg).await.unwrap();
+    let addr = starting.addr;
+    let http = Http::new(addr);
+    let mut steps = Vec::new();
+    for _ in 0..200 {
+        let (code, body) = http.get(routes::HEALTH).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        if v["status"] == "migrating" && !steps.contains(&v["step"]) {
+            steps.push(v["step"].clone());
+            if v["step"].as_str().unwrap().contains("bodies") {
+                assert!(
+                    v["done"].as_u64().unwrap() <= v["total"].as_u64().unwrap(),
+                    "{v}"
+                );
+                break;
+            }
+        }
+        assert_ne!(v["status"], "ok", "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        steps,
+        [
+            "schema 19 to 20",
+            "schema 20: moving envelopes and ciphertexts into bodies"
+        ]
+    );
+    let r = reqwest::get(format!("http://{addr}{}", routes::election(&eid)))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 503);
+    assert_eq!(r.headers()["retry-after"], "1");
+    let e: ApiError = decode(&r.bytes().await.unwrap()).unwrap();
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    match tokio_tungstenite::connect_async(format!("ws://{addr}{}", routes::SESSION)).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 503),
+        other => panic!("a session during the start-up: {:?}", other.map(|_| ())),
+    }
+    let hub = starting.ready().await.unwrap();
+    let (code, body) = http.get(routes::HEALTH).await;
+    assert_eq!(
+        (code, body.as_slice()),
+        (200, br#"{"status":"ok"}"#.as_slice())
+    );
+    let (code, _) = http.get(&routes::election(&[9; 32])).await;
+    assert_eq!(code, 404, "served once ready");
+    assert_eq!(version(&path), 20);
+    hub.kill().await;
+}
+
+/// SPEC.md "Signals, timeouts and versions": a start-up that fails returns its own error within
+/// the drain bound, even with a client stalled half way through a request, and frees the lock.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_start_returns_its_error_despite_a_stalled_client() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = v16_copy("migrate_fail_stalled");
+    Connection::open(dir.join("hub.db"))
+        .unwrap()
+        .execute(
+            "UPDATE elections SET params = x'05' WHERE state = 'finished'",
+            [],
+        )
+        .unwrap();
+    let mut cfg = hub_config(&dir, 5);
+    cfg.migration_delay = Some(std::time::Duration::from_millis(1000));
+    let starting = wardens_hub::start(cfg).await.unwrap();
+    // A request head that never ends: the server is still reading it when the start-up fails.
+    let mut stalled = tokio::net::TcpStream::connect(starting.addr).await.unwrap();
+    stalled
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: hub\r\n")
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), starting.ready())
+        .await
+        .expect("the failed start-up waited for the stalled client");
+    match r {
+        Err(wardens_hub::HubError::Store(HubStoreError::Decode(_))) => {}
+        Err(e) => panic!("not the migration's error: {e}"),
+        Ok(_) => panic!("a migration that fails"),
+    }
+    hub_store::lock_data_dir(&dir).expect("the data directory is still locked");
+    drop(stalled);
+}

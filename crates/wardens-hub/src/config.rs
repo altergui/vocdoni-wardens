@@ -259,11 +259,15 @@ pub struct HubConfig {
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
-    /// Test hook: startup pause after the listener is bound and before persisted elections
-    /// are resumed, so a test can connect a warden in that window. Kept out of `HubHooks`,
-    /// which callers build as a struct literal.
+    /// Test hook: startup pause after the store is open and before persisted elections are
+    /// resumed, so a test acts while the hub is still starting. Kept out of `HubHooks`, which
+    /// callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
+    /// Test hook: each migrating step of the start-up waits this long first, so a test reads
+    /// `/v1/health` during a migration. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub migration_delay: Option<Duration>,
     /// Test hook: no purge runs, so a test reads what a terminal election recorded before it
     /// (SPEC.md "Retention"). Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -304,6 +308,10 @@ pub struct HubConfig {
     /// answered, so a test acts while the election is `Tallying`. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub hold_partial_grace: bool,
+    /// Test hook: runs inside each `incremental_vacuum` step, holding the writer, with its page
+    /// limit. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub slow_vacuum_step: Option<Arc<dyn Fn(i64) + Send + Sync>>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -363,6 +371,7 @@ impl fmt::Debug for HubConfig {
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
+            .field("migration_delay", &self.migration_delay)
             .field("hold_purge", &self.hold_purge)
             .field("alter_offered_ct", &self.alter_offered_ct)
             .field("alter_offered_cd", &self.alter_offered_cd)
@@ -372,7 +381,8 @@ impl fmt::Debug for HubConfig {
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
             .field("explorer_query_delay", &self.explorer_query_delay)
-            .field("hold_partial_grace", &self.hold_partial_grace);
+            .field("hold_partial_grace", &self.hold_partial_grace)
+            .field("slow_vacuum_step", &self.slow_vacuum_step.is_some());
         d.finish()
     }
 }
@@ -428,6 +438,8 @@ impl HubConfig {
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
             #[cfg(feature = "test-hooks")]
+            migration_delay: None,
+            #[cfg(feature = "test-hooks")]
             hold_purge: false,
             #[cfg(feature = "test-hooks")]
             alter_offered_ct: false,
@@ -447,6 +459,8 @@ impl HubConfig {
             explorer_query_delay: None,
             #[cfg(feature = "test-hooks")]
             hold_partial_grace: false,
+            #[cfg(feature = "test-hooks")]
+            slow_vacuum_step: None,
         }
     }
 
