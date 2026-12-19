@@ -33,6 +33,10 @@ specifies how it works.
   outcome per envelope), forms batches from its durable queue whatever the clients send, and
   clients follow each ballot to `logged`, certified from the batch's digests, or `refused`
   ([Ingest queue](SPEC.md#65-ingest-queue)).
+- Election groups: a vote larger than one election (one million voters) runs as census shard
+  elections on several hubs under one organizer-signed manifest; `verify group` sums the covered
+  shards and names every shard and voter not covered, and a failed shard is rerun alone
+  ([Election groups](SPEC.md#54-election-groups)).
 - Public explorer: a JSON API on the hub, a [web explorer](#explorer) that re-checks elections and
   receipts in the browser, a [TypeScript SDK](#typescript-sdk) and a [CLI verifier](#cli).
 
@@ -136,11 +140,14 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
-to 19 to schema 20 on start (moving queued and held ballots into bodies, a progress line per
-64 MiB), and this warden a schema 14 or 15 one to 16 (`warden check-upgrade --data-dir ...` shows
-what a start would do). The previous hub release cannot open schema 20: to
-go back, stop the hub and run `wardens-hub --downgrade-schema 19 --data-dir ...`, which is
-refused while a live election holds a ballot (roll forward instead); schema 19 goes back to 18
+to 20 to schema 21 on start (19 to 20 moves queued and held ballots into bodies, a progress line
+per 64 MiB; 20 to 21 adds two empty tables and reads the election descriptions only), and this
+warden a schema 14 or 15 one to 16 (`warden check-upgrade --data-dir ...` shows what a start would
+do). The previous hub release cannot open schema 21: stop the hub and run `wardens-hub
+--downgrade-schema 20 --data-dir ...`, refused while the file holds a group object; after it a
+shard's hub no longer gates ballots, closes or results by group. Schema 20 goes back to 19 with
+`--downgrade-schema 19`, refused while a live election holds a ballot (roll forward instead); 19
+goes back to 18
 the same way, and 18 to 17 once the ingest queue is empty. A warden goes back one schema at a
 time with `warden downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
@@ -398,7 +405,14 @@ target/release/wardens-cli verify election --hub http://127.0.0.1:8700 --trusted
   --election <election id hex> [--proofs]
 target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
   --receipt receipt.json   # or --code <the 130-character verification code>
+target/release/wardens-cli verify group --hub https://hub.example --trusted $D/trusted.txt \
+  --group <group id hex> --manifest-digest <the published manifest digest hex>
 ```
+
+A national vote runs as a group of shard elections ([Election groups](SPEC.md#54-election-groups)):
+`verify group` checks every shard against the manifest digest the organizer published, sums the
+covered tallies and names every shard and voter it could not count; `watch group`, run from
+before `start`, records any shard closed early.
 
 `--trusted` is the trusted list of [Running the hub and wardens by hand](#running-the-hub-and-wardens-by-hand);
 `receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it, and
@@ -565,7 +579,7 @@ BENCHMARK.md refreshes.
 | `wardens-wasm` | The WASM ballot prover and its Node harnesses |
 | `wardens-verified` | The verified-mode binaries `wardens-hub-verified` and `warden-verified` |
 | `wardens-sdk-wasm` | The SDK's WebAssembly and native exports: keys, organizer and voter operations, the whole-election and receipt verifier |
-| `wardens-cli` | `wardens-cli verify election` and `verify receipt` |
+| `wardens-cli` | `wardens-cli verify election`, `verify receipt`, `verify group` and `watch group` |
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
 
 The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk)),

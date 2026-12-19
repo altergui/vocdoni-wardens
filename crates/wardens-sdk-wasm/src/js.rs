@@ -242,3 +242,38 @@ pub async fn verify_election_bytes(
     .await;
     to_js(&r)
 }
+
+/// `wardens_sdk::group::verify_group` from `hub_url`'s group objects, as `GroupReportJson`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(unchecked_return_type = "GroupReportJson")]
+pub async fn verify_group(
+    hub_url: String,
+    group_id_hex: String,
+    manifest_digest_hex: String,
+    trusted_list_text: String,
+    check_ballot_proofs: bool,
+    parallel: u32,
+    observations_json: Option<String>,
+    loopback_http: bool,
+    allowed_hubs_json: Option<String>,
+) -> Result<JsValue, Error> {
+    let allowed: Option<Vec<String>> = match allowed_hubs_json.as_deref().map(serde_json::from_str)
+    {
+        None => None,
+        Some(Ok(l)) => Some(l),
+        Some(Err(e)) => return Err(Error::invalid("allowedHubs", e.to_string())),
+    };
+    let r = crate::group::verify_group(
+        &hub_url,
+        &group_id_hex,
+        &manifest_digest_hex,
+        &trusted_list_text,
+        check_ballot_proofs,
+        usize::try_from(parallel).unwrap_or(1),
+        observations_json.as_deref(),
+        loopback_http,
+        allowed,
+    )
+    .await;
+    JSON::parse(&r.to_json()).map_err(|_| Error::new(Kind::Internal, "json", "group report"))
+}
