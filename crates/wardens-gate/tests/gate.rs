@@ -102,13 +102,19 @@ fn params(nonce: [u8; 32], eligibility: Eligibility) -> ElectionParams {
         num_fields: 2,
         max_value: 1,
         start: 1,
-        end: 2,
+        end: 1_900_000_000,
         flags: 0,
         organizer_pk: pk,
         eligibility,
         ballot_rules: [0; 32],
         committee: vec![[1; 32], [2; 32], [3; 32]],
     }
+}
+
+/// The organizer's creation signature over `p`.
+fn organizer_sig(p: &ElectionParams) -> Vec<u8> {
+    let sk = UserSigningKey::from_seed(&ORGANIZER);
+    wardens_protocol::params::sign_create(p, &sk, &mut ChaCha20Rng::seed_from_u64(7)).unwrap()
 }
 
 fn publish(
@@ -120,7 +126,7 @@ fn publish(
 ) {
     let info = ElectionInfo {
         params: p.clone(),
-        organizer_sig: Vec::new(),
+        organizer_sig: organizer_sig(p),
         state,
         key_set: None,
         batch_count: 0,
@@ -750,5 +756,191 @@ async fn resend_gets_a_text_part_only_with_the_key() {
     assert_eq!(sent[0].0, "Bearer re_test");
     let keys: Vec<&String> = sent[0].1.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["from", "subject", "text", "to"]);
+    g.h.shutdown().await;
+}
+
+/// Sets the stored election's signed `end` and its state at the fake hub.
+fn set_info(hub: &Hub, p: &ElectionParams, end: u64, state: ElectionState) {
+    let mut h = hub.lock().unwrap();
+    let e = h.get_mut(&hex::encode(p.election_id)).unwrap();
+    let mut info: ElectionInfo = wardens_protocol::wire::decode(&e.info).unwrap();
+    info.params.end = end;
+    info.organizer_sig = organizer_sig(&info.params);
+    info.state = state;
+    e.info = encode(&info).unwrap();
+}
+
+/// SPEC.md "Retention": after `end` an election's bindings and counters go once the hub reports
+/// it terminal, or at `end + MAX_TALLY_DEADLINE` anyway; before `end` nothing goes; past months'
+/// counters go.
+#[tokio::test]
+async fn the_sweep_forgets_ended_elections_and_past_months() {
+    use wardens_protocol::params::MAX_TALLY_DEADLINE;
+    let (url, hub) = fake_hub().await;
+    let g = gate("retention", &url, |_| {}).await;
+    let now = g.clock.load(Ordering::SeqCst);
+    let csp = open(&hub, &g.h.csp_public_key, 10, 1, ElectionState::Ready);
+    let census = mailed(&hub, 2, "T", "email", 1);
+    for p in [&csp, &census] {
+        set_info(&hub, p, now + 1000, ElectionState::Ready);
+    }
+    assert_eq!(g.credential(&csp.election_id, &voter(0)).await.0, 200);
+    let r = g.invite(&census, &[("a@x.org", 0)], ORGANIZER).await;
+    assert_eq!(statuses(&r), ["sent"]);
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let rows = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let held = || {
+        (
+            rows("SELECT count(*) FROM bindings"),
+            rows(
+                "SELECT count(*) FROM counters WHERE key LIKE 'mail/election/%' OR key LIKE 'mail/address/%'",
+            ),
+            rows("SELECT count(*) FROM gate_elections"),
+        )
+    };
+    assert_eq!(held(), (1, 2, 2));
+    db.execute(
+        "INSERT INTO counters VALUES ('mail/month/2000-01', 0, 3)",
+        [],
+    )
+    .unwrap();
+    // Terminal at the hub before the end: kept.
+    for p in [&csp, &census] {
+        set_info(&hub, p, now + 1000, ElectionState::Finished);
+    }
+    assert!(g.h.sweep().await.unwrap().is_empty());
+    assert_eq!(held(), (1, 2, 2));
+    assert_eq!(
+        rows("SELECT count(*) FROM counters WHERE key = 'mail/month/2000-01'"),
+        0
+    );
+    assert_eq!(
+        rows("SELECT count(*) FROM counters WHERE key LIKE 'mail/month/%'"),
+        1,
+        "this month's counter stays"
+    );
+    // After the end the terminal one goes; one the hub no longer serves waits for the deadline.
+    g.clock.store(now + 2000, Ordering::SeqCst);
+    hub.lock().unwrap().remove(&hex::encode(census.election_id));
+    assert_eq!(g.h.sweep().await.unwrap(), vec![csp.election_id]);
+    assert_eq!(held(), (0, 2, 1));
+    g.clock
+        .store(now + 1000 + MAX_TALLY_DEADLINE + 1, Ordering::SeqCst);
+    assert_eq!(g.h.sweep().await.unwrap(), vec![census.election_id]);
+    assert_eq!(held(), (0, 0, 0));
+    g.h.shutdown().await;
+}
+
+/// A version 1 `gate.db` opens as version 2 with its rows; an unknown version is refused.
+#[test]
+fn a_schema_1_gate_db_migrates_in_place() {
+    use wardens_gate::store::{SCHEMA, SCHEMA_VERSION, Store};
+    let dir = tmpdir("gate_v1");
+    let path = dir.join("gate.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("PRAGMA user_version = 1; INSERT INTO counters VALUES ('mail/day', 0, 1);")
+            .unwrap();
+    }
+    drop(Store::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(one("PRAGMA user_version"), SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(one("SELECT count(*) FROM counters"), 1);
+    assert_eq!(one("SELECT count(*) FROM gate_elections"), 0);
+    c.execute_batch("PRAGMA user_version = 3").unwrap();
+    assert!(Store::open(&path).is_err());
+}
+
+/// `--mail-outbox` writes voting links to disk: the binary refuses it without `--dev`.
+#[test]
+fn the_mail_outbox_needs_dev() {
+    let dir = tmpdir("outbox_dev");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_wardens-gate"))
+        .env_remove("RESEND_API_KEY")
+        .args([
+            "--hub",
+            "http://127.0.0.1:9",
+            "--vote-url",
+            "http://vote.test",
+        ])
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("--mail-outbox")
+        .arg(dir.join("outbox"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--dev"), "{err}");
+}
+
+/// SPEC.md "Retention": the gate serves an election only before its organizer-signed `end`, so
+/// one the sweep forgets is never served, and counted, again.
+#[tokio::test]
+async fn an_election_is_served_only_before_its_signed_end() {
+    let (url, hub) = fake_hub().await;
+    let g = gate("served_until_end", &url, |_| {}).await;
+    let now = g.clock.load(Ordering::SeqCst);
+    let p = open(&hub, &g.h.csp_public_key, 10, 1, ElectionState::Ready);
+    set_info(&hub, &p, now - 1, ElectionState::Ready);
+    assert_eq!(
+        code(&g.credential(&p.election_id, &voter(0)).await),
+        (409, "election_not_ready")
+    );
+    // An unsigned or re-signed `end` is not the organizer's.
+    {
+        let mut h = hub.lock().unwrap();
+        let e = h.get_mut(&hex::encode(p.election_id)).unwrap();
+        let mut info: ElectionInfo = wardens_protocol::wire::decode(&e.info).unwrap();
+        info.params.end = now + 1000;
+        e.info = encode(&info).unwrap();
+    }
+    assert_eq!(
+        code(&g.credential(&p.election_id, &voter(0)).await),
+        (400, "wrong_election")
+    );
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let noted: i64 = db
+        .query_row("SELECT count(*) FROM gate_elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(noted, 0);
+    g.h.shutdown().await;
+}
+
+/// SPEC.md "Retention": the bindings and mail counters of an election served before schema 2
+/// are swept too: noted at the first sweep, forgotten MAX_TALLY_DEADLINE later if the hub no
+/// longer serves it.
+#[tokio::test]
+async fn elections_served_before_schema_2_are_swept_too() {
+    use wardens_protocol::params::MAX_TALLY_DEADLINE;
+    let (url, _hub) = fake_hub().await;
+    let eid = [0x5E; 32];
+    let e = hex::encode(eid);
+    let g = gate("pre_schema_2", &url, |c| {
+        std::fs::create_dir_all(&c.data_dir).unwrap();
+        let db = rusqlite::Connection::open(c.data_dir.join("gate.db")).unwrap();
+        db.execute_batch(wardens_gate::store::SCHEMA).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA user_version = 1;
+             INSERT INTO bindings VALUES (x'{e}', zeroblob(32), zeroblob(32), 1);
+             INSERT INTO counters VALUES ('mail/election/{e}', 0, 1);
+             INSERT INTO counters VALUES ('mail/address/{e}/{h}', 0, 1);",
+            h = "ab".repeat(32)
+        ))
+        .unwrap();
+    })
+    .await;
+    let db = rusqlite::Connection::open(g.dir.join("data").join("gate.db")).unwrap();
+    let rows = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert!(g.h.sweep().await.unwrap().is_empty());
+    assert_eq!(rows("SELECT count(*) FROM gate_elections"), 1);
+    g.clock.fetch_add(MAX_TALLY_DEADLINE + 1, Ordering::SeqCst);
+    assert_eq!(g.h.sweep().await.unwrap(), vec![eid]);
+    let counters = format!("SELECT count(*) FROM counters WHERE key LIKE 'mail/%{e}%'");
+    assert_eq!(rows("SELECT count(*) FROM bindings") + rows(&counters), 0);
+    assert_eq!(rows("SELECT count(*) FROM gate_elections"), 0);
     g.h.shutdown().await;
 }

@@ -21,12 +21,16 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long, required_unless_present = "downgrade_schema")]
+    #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum"])]
     registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 17, from 18,
-    /// with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
+    /// Takes the database in `--data-dir` back to this schema version and exits: 18 from 19,
+    /// or 17 from 18 with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
     #[arg(long, value_name = "VERSION")]
     downgrade_schema: Option<i64>,
+    /// Offline, hub stopped: switches hub.db to incremental auto-vacuum, rewrites it and exits;
+    /// refused while an election is not finished or failed (SPEC.md "Retention").
+    #[arg(long, conflicts_with = "downgrade_schema")]
+    vacuum: bool,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -90,9 +94,20 @@ struct Args {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     tally_deadline_secs: Option<u64>,
-    /// Grace after the theta-th partial (default 10).
+    /// Least grace after the theta-th partial for the other members (default 60).
     #[arg(long)]
     partial_grace_secs: Option<u64>,
+    /// Unverified elections: longest wait after a custody quorum for the other connected
+    /// members, in milliseconds (default 1000; 0 allowed).
+    #[arg(long)]
+    straggler_grace_ms: Option<u64>,
+    /// Seconds before `end` from which a batch is refused `Busy` if the queue could not drain
+    /// by `end` plus the close drain (default 300).
+    #[arg(long)]
+    close_guard_secs: Option<u64>,
+    /// Least logging rate, rows per second, the close guard assumes (default 20).
+    #[arg(long)]
+    close_guard_floor: Option<u32>,
     /// An origin whose pages may read the GET routes (repeatable; `*` for any). Without it the
     /// hub sends no CORS headers.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
@@ -144,13 +159,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     if let Some(v) = args.downgrade_schema {
-        if v != 17 {
-            return Err(anyhow!("only --downgrade-schema 17 is supported"));
-        }
         let db = args.data_dir.join("hub.db");
-        wardens_hub::store::downgrade_to_17(&db)
-            .with_context(|| format!("downgrading {}", db.display()))?;
-        tracing::info!(db = %db.display(), "hub database is at schema 17");
+        match v {
+            18 => wardens_hub::store::downgrade_to_18(&db),
+            17 => wardens_hub::store::downgrade_to_17(&db),
+            _ => return Err(anyhow!("only --downgrade-schema 18 or 17 is supported")),
+        }
+        .with_context(|| format!("downgrading {}", db.display()))?;
+        tracing::info!(db = %db.display(), version = v, "hub database downgraded");
+        return Ok(());
+    }
+    if args.vacuum {
+        let db = args.data_dir.join("hub.db");
+        let v = wardens_hub::store::vacuum(&db)
+            .with_context(|| format!("vacuuming {}", db.display()))?;
+        println!("hub.db: {} -> {} bytes", v.before, v.after);
         return Ok(());
     }
     let registry = args
@@ -202,6 +225,13 @@ async fn main() -> anyhow::Result<()> {
     }
     cfg.batch_fill = args.batch_fill;
     secs(args.close_drain_secs, &mut cfg.close_drain);
+    if let Some(ms) = args.straggler_grace_ms {
+        cfg.straggler_grace = Duration::from_millis(ms);
+    }
+    secs(args.close_guard_secs, &mut cfg.close_guard);
+    if let Some(n) = args.close_guard_floor {
+        cfg.close_guard_floor = n;
+    }
     cfg.organizers = args.organizers;
     cfg.allow_any_organizer = args.allow_any_organizer;
     if let Some(n) = args.max_live_elections_per_organizer {

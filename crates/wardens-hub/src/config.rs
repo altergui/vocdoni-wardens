@@ -94,8 +94,9 @@ pub struct HubTimeouts {
     /// covers the acks and the wardens' re-decapsulation of the counted set. It never runs past
     /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first.
     pub tally_deadline: Duration,
-    /// Unverified elections: wait after the theta-th valid partial before computing the result,
-    /// so later partials cross-check it. A verified election finishes on the theta-th.
+    /// Unverified elections: least wait after the theta-th valid partial for the other connected
+    /// members, so later partials cross-check the result (SPEC.md "Election states"). A verified election
+    /// finishes on the theta-th.
     pub partial_grace: Duration,
     /// Scheduler period.
     pub tick: Duration,
@@ -134,7 +135,7 @@ impl Default for HubTimeouts {
             report_timeout: Duration::from_secs(30),
             ready_deadline: Duration::from_secs(1800),
             tally_deadline: Duration::from_secs(3600),
-            partial_grace: Duration::from_secs(10),
+            partial_grace: Duration::from_secs(60),
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
             transfer_idle: Duration::from_secs(60),
@@ -227,9 +228,17 @@ pub struct HubConfig {
     /// Verified elections: unreversed strikes (packages it NACKed, re-admitted and logged without
     /// its valid complaint; default 8) at which a warden's NACKs are ignored.
     pub max_unproven_nacks: u32,
-    /// Verified elections: first offers in a row a connected warden may leave unanswered before
-    /// it is no longer waited for, until it answers an offer within `nack_grace` (default 3).
+    /// First offers in a row a connected warden may leave unanswered before it is no longer
+    /// waited for, until it answers an offer within `nack_grace` (default 3).
     pub silent_batches: u32,
+    /// Unverified elections: after a custody quorum, the longest wait for the other connected
+    /// members (default 1 s; 0 allowed); it keeps slower wardens in step (SPEC.md "Election states").
+    pub straggler_grace: Duration,
+    /// Close-time admission (SPEC.md "Ingest queue"): this long before `end` (default 300 s) a
+    /// request is refused `Busy` once the queue could not drain by `end + close_drain`.
+    pub close_guard: Duration,
+    /// Least logging rate, rows per second, the close-time admission assumes (default 20).
+    pub close_guard_floor: u32,
     /// Verified elections: packages of one voter rejected by valid complaints (default 3)
     /// beyond which its packages are refused (`TooManyRejected`).
     pub max_rejected_per_voter: u32,
@@ -255,6 +264,10 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
+    /// Test hook: no purge runs, so a test reads what a terminal election recorded before it
+    /// (SPEC.md "Retention"). Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub hold_purge: bool,
     /// Test hook: a dishonest hub that flips one bit of the first package's own ciphertext in
     /// every member's custody offer, the public form left alone. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -287,6 +300,10 @@ pub struct HubConfig {
     /// the explorer's admission. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub explorer_query_delay: Option<Duration>,
+    /// Test hook: an unverified tally waits out the whole partial grace even when every member
+    /// answered, so a test acts while the election is `Tallying`. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub hold_partial_grace: bool,
 }
 
 impl fmt::Debug for HubConfig {
@@ -324,6 +341,9 @@ impl fmt::Debug for HubConfig {
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
+            .field("straggler_grace", &self.straggler_grace)
+            .field("close_guard", &self.close_guard)
+            .field("close_guard_floor", &self.close_guard_floor)
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("organizers", &self.organizers)
             .field("allow_any_organizer", &self.allow_any_organizer)
@@ -343,6 +363,7 @@ impl fmt::Debug for HubConfig {
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
+            .field("hold_purge", &self.hold_purge)
             .field("alter_offered_ct", &self.alter_offered_ct)
             .field("alter_offered_cd", &self.alter_offered_cd)
             .field("tamper_catch_up_cts", &self.tamper_catch_up_cts)
@@ -350,7 +371,8 @@ impl fmt::Debug for HubConfig {
             .field("replay_logged", &self.replay_logged)
             .field("skip_admission", &self.skip_admission)
             .field("freeze_store_failures", &self.freeze_store_failures)
-            .field("explorer_query_delay", &self.explorer_query_delay);
+            .field("explorer_query_delay", &self.explorer_query_delay)
+            .field("hold_partial_grace", &self.hold_partial_grace);
         d.finish()
     }
 }
@@ -391,6 +413,9 @@ impl HubConfig {
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
+            straggler_grace: Duration::from_secs(1),
+            close_guard: Duration::from_secs(300),
+            close_guard_floor: 20,
             max_rejected_per_voter: 3,
             organizers: None,
             allow_any_organizer: false,
@@ -402,6 +427,8 @@ impl HubConfig {
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
+            #[cfg(feature = "test-hooks")]
+            hold_purge: false,
             #[cfg(feature = "test-hooks")]
             alter_offered_ct: false,
             #[cfg(feature = "test-hooks")]
@@ -418,6 +445,8 @@ impl HubConfig {
             freeze_store_failures: Default::default(),
             #[cfg(feature = "test-hooks")]
             explorer_query_delay: None,
+            #[cfg(feature = "test-hooks")]
+            hold_partial_grace: false,
         }
     }
 
@@ -460,7 +489,12 @@ mod tests {
         assert_eq!(c.max_queued_per_voter, 2);
         assert_eq!(
             (c.batch_linger, c.fill(), c.close_drain),
-            (Duration::from_millis(250), 512, Duration::from_secs(45))
+            (Duration::from_millis(250), 1024, Duration::from_secs(45))
+        );
+        assert_eq!(c.max_batch, 1024);
+        assert_eq!(
+            (c.close_guard, c.close_guard_floor, c.straggler_grace),
+            (Duration::from_secs(300), 20, Duration::from_secs(1))
         );
         assert_eq!(c.timeouts, t);
         assert_eq!(

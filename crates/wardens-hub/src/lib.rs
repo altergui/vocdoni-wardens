@@ -20,7 +20,9 @@ pub mod explorer;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 pub mod ingest;
+pub mod metrics;
 pub mod registry;
+pub mod retention;
 pub mod scheduler;
 pub mod sessions;
 pub mod store;
@@ -147,6 +149,10 @@ pub struct AppInner {
     /// The enqueue writer's inbox and the queue counts the API checks first.
     pub ingest: ingest::Ingest,
     pub gauge: ingest::QueueGauge,
+    /// Batch phases and per-member offer pushes (SPEC.md "Sizing under load").
+    pub metrics: metrics::Metrics,
+    /// Woken after each terminal transaction: the purge starts at once (SPEC.md "Retention").
+    pub purge_wake: tokio::sync::Notify,
     /// The explorer API's own read-only connections and admission.
     pub explorer: explorer::reader::Readers,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -318,6 +324,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             config.data_dir.display()
         ))
     })?;
+    let lock = store::lock_data_dir(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
     let path = config.db_path();
@@ -370,6 +377,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         admissions,
         ingest: Default::default(),
         gauge: Default::default(),
+        metrics: Default::default(),
+        purge_wake: tokio::sync::Notify::new(),
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: api::HeavySeats::new(config.heavy_reads),
@@ -406,6 +415,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     ingest::refresh(&app).await;
     ingest::read_disk(&app).await;
     app.track(tokio::spawn(ingest::run(app.clone())));
+    app.track(tokio::spawn(metrics_minutes(app.clone())));
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);
@@ -422,13 +432,29 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         }
     });
     let scheduler = tokio::spawn(scheduler::run(app.clone()));
+    // After the server: a start-up purge never delays serving.
+    app.track(tokio::spawn(retention::run(app.clone())));
     tracing::info!(%addr, "hub listening");
     Ok(HubHandle {
         addr,
         app,
         serve: Some(serve),
         scheduler: Some(scheduler),
+        _lock: lock,
     })
+}
+
+/// Logs the ingest metrics of each minute.
+async fn metrics_minutes(app: AppState) {
+    let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
+    minute.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = app.dead.wait() => return,
+            _ = minute.tick() => app.metrics.roll_minute(),
+        }
+    }
 }
 
 /// The organizer allowlist of `config` (SPEC.md "Limits"); `None` lets any key create.
@@ -463,6 +489,8 @@ pub struct HubHandle {
     app: AppState,
     serve: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
+    /// The data directory's lock, released with the handle.
+    _lock: std::fs::File,
 }
 
 impl HubHandle {

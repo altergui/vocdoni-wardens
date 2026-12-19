@@ -118,10 +118,14 @@ pub struct ClusterConfig {
     /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
     /// seeds the cluster captures.
     pub complaints: bool,
+    /// No purge at the hub or the wardens, so a test reads what a terminal election recorded.
+    pub hold_purge: bool,
     /// Per-warden complaint prover overrides (a slow warden).
     pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
     /// Every warden's proving budget (`None`: the machine's default).
     pub proving_slots: Option<usize>,
+    /// The hub waits out the whole partial grace, so a test acts while it is `Tallying`.
+    pub hold_partial_grace: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -133,6 +137,7 @@ pub fn node_timeouts() -> NodeTimeouts {
         http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
+        commit_wait: Duration::from_secs(2),
     }
 }
 
@@ -157,8 +162,10 @@ impl ClusterConfig {
             replay_logged: false,
             skip_admission: false,
             complaints: false,
+            hold_purge: false,
             complaint_provers: Vec::new(),
             proving_slots: None,
+            hold_partial_grace: false,
         }
     }
 }
@@ -294,6 +301,8 @@ impl Cluster {
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;
+        hub_config.hold_partial_grace = cfg.hold_partial_grace;
+        hub_config.hold_purge = cfg.hold_purge;
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();
@@ -322,7 +331,8 @@ impl Cluster {
             if let Some(n) = cfg.proving_slots {
                 config.proving_slots = n;
             }
-            let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
+            let mut hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
+            hooks.hold_purge |= cfg.hold_purge;
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
                 .await
@@ -545,6 +555,67 @@ impl Cluster {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .expect("open warden db")
+    }
+
+    /// Waits until the hub and every running warden purged the terminal election `id` (SPEC.md
+    /// "Retention"), then checks that its deleted tables hold nothing of it.
+    pub async fn wait_purged(&self, id: &ElectionId) {
+        let running: Vec<usize> = (1..=self.wardens.len())
+            .filter(|i| self.wardens[i - 1].handle.is_some())
+            .collect();
+        self.wait_purged_by(id, running).await;
+    }
+
+    /// [`Cluster::wait_purged`] for the hub only: wardens still busy may purge later.
+    pub async fn wait_hub_purged(&self, id: &ElectionId) {
+        self.wait_purged_by(id, Vec::new()).await;
+    }
+
+    async fn wait_purged_by(&self, id: &ElectionId, running: Vec<usize>) {
+        let hub = self.hub_db_path();
+        let e = hex32(id);
+        wait_until("hub and wardens purged", Duration::from_secs(60), || {
+            let (hub, e, running) = (hub.clone(), e.clone(), running.clone());
+            async move {
+                let sql = format!(
+                    "SELECT count(*) FROM elections WHERE election_id = x'{e}' AND purged_at IS NOT NULL"
+                );
+                let wardens = running.iter().all(|i| {
+                    let sql = format!(
+                        "SELECT count(*) FROM elections WHERE election_id = x'{e}' AND purged = 1"
+                    );
+                    self.warden_db(*i)
+                        .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                        .is_ok_and(|n| n == 1)
+                });
+                (hub_count(&hub, &sql) == 1 && wardens).then_some(())
+            }
+        })
+        .await;
+        for t in [
+            "ingest_refused",
+            "quarantine",
+            "running_sums",
+            "ingest_queue",
+            "cts",
+        ] {
+            let sql = format!("SELECT count(*) FROM {t} WHERE election_id = x'{e}'");
+            assert_eq!(hub_count(&hub, &sql), 0, "hub {t}");
+        }
+        for i in running {
+            for t in [
+                "batches",
+                "packages",
+                "package_blobs",
+                "acks",
+                "census",
+                "own_cts",
+            ] {
+                let sql = format!("SELECT count(*) FROM {t} WHERE election_id = x'{e}'");
+                let n: i64 = self.warden_db(i).query_row(&sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(n, 0, "warden {i} {t}");
+            }
+        }
     }
 
     /// Moves warden `i`'s election past `end + MAX_TALLY_DEADLINE`, after which a terminal state

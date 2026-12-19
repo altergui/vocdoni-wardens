@@ -31,7 +31,7 @@ use crate::config::{NodeTimeouts, WardenConfig};
 use crate::error::NodeError;
 use crate::hub_api::{HttpHubApi, HubApi};
 use crate::metrics::Snapshot;
-use crate::reconcile::{CatchUpOutcome, LiveHint};
+use crate::reconcile::{CatchUpOutcome, FailureStreak, LiveHint};
 use crate::{Node, blocking, election_of, identity, store};
 
 /// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
@@ -260,6 +260,12 @@ impl<A: HubApi + 'static> Shared<A> {
     fn set_outbound(&self, out: Option<Out>) {
         lock(&self.synced).clear();
         self.link.set_outbound(out);
+    }
+
+    /// Drops the session's entries of an election that has no more work (SPEC.md "Retention").
+    fn forget(&self, eid: &ElectionId) {
+        lock(&self.synced).remove(eid);
+        lock(&self.upload_retry).retain(|(e, _), _| e != eid);
     }
 
     fn send_initiated(&self, msg: WardenToHub) {
@@ -511,6 +517,8 @@ async fn worker<A: HubApi + 'static>(
     eid: ElectionId,
     mut rx: mpsc::Receiver<Job>,
 ) {
+    // Goes with the worker: a released election starts the count over.
+    let mut streak = FailureStreak::default();
     loop {
         let job = tokio::select! {
             j = rx.recv() => match j {
@@ -556,7 +564,7 @@ async fn worker<A: HubApi + 'static>(
                     synced: lock(&sh.synced).contains(&eid),
                     queued: rx.len(),
                 });
-                let (msgs, outcome) = sh.node.reconcile_hinted(&eid, hint).await;
+                let (msgs, outcome) = sh.node.reconcile_counted(&eid, hint, &mut streak).await;
                 {
                     let mut synced = lock(&sh.synced);
                     match outcome {
@@ -568,6 +576,17 @@ async fn worker<A: HubApi + 'static>(
                         }
                         CatchUpOutcome::DeferredBusy => {}
                     }
+                }
+                if outcome == CatchUpOutcome::DeferredLag {
+                    // The push may be lost: the log entry is fetched `commit_wait` from now at
+                    // the latest (SPEC.md "Custody").
+                    let s = sh.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = tokio::time::sleep(s.timeouts.commit_wait) => s.queue_reconcile(eid),
+                            _ = s.halted() => {}
+                        }
+                    });
                 }
                 for msg in msgs {
                     sh.send_initiated(msg);
@@ -593,6 +612,8 @@ async fn worker<A: HubApi + 'static>(
             let mut queues = lock(&sh.queues);
             if rx.is_empty() && !rx.is_closed() {
                 queues.remove(&eid);
+                drop(queues);
+                sh.forget(&eid);
                 return;
             }
         }
@@ -899,6 +920,28 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     }
 }
 
+/// Longest sleep of the purge task between passes.
+pub const PURGE_POLL: Duration = Duration::from_secs(60);
+
+/// Purges destroyed elections on its own task (SPEC.md "Retention"): at start-up, after each
+/// destruction and every [`PURGE_POLL`]; then drops their session entries, whether or not
+/// they still have a worker.
+async fn purge_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    loop {
+        let s = sh.clone();
+        match blocking(move || s.node.core.purge_destroyed(&|| !s.is_halted())).await {
+            Ok(done) => done.iter().for_each(|eid| sh.forget(eid)),
+            Err(NodeError::Stopped) => return,
+            Err(e) => tracing::warn!(error = %e, "purge failed; retrying"),
+        }
+        tokio::select! {
+            _ = sh.node.core.purge_wake.notified() => {}
+            _ = tokio::time::sleep(PURGE_POLL) => {}
+            _ = sh.halted() => return,
+        }
+    }
+}
+
 /// Longest sleep of the expiry timer, so a new election's deadline is seen in time.
 pub const EXPIRY_POLL: Duration = Duration::from_secs(5);
 
@@ -933,6 +976,7 @@ async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     let ws_url = config.ws_url()?;
     identity::create_data_dir(&config.data_dir)?;
+    let lock = store::lock_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;
     let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
     let link = api.link();
@@ -976,12 +1020,14 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         tokio::spawn(reconcile_timer(sh.clone())),
         tokio::spawn(progress_ticker(sh.clone())),
         tokio::spawn(expiry_timer(sh.clone())),
+        tokio::spawn(purge_timer(sh.clone())),
     ];
     Ok(WardenHandle {
         warden_id,
         data_dir: config.data_dir,
         shared: sh,
         main,
+        _lock: lock,
     })
 }
 
@@ -990,6 +1036,8 @@ pub struct WardenHandle {
     pub data_dir: PathBuf,
     shared: Arc<Shared<HttpHubApi>>,
     main: Vec<JoinHandle<()>>,
+    /// The data directory's lock, released with the handle.
+    _lock: std::fs::File,
 }
 
 impl WardenHandle {
@@ -1041,6 +1089,24 @@ impl WardenHandle {
     #[cfg(feature = "test-hooks")]
     pub fn election_queues(&self) -> usize {
         lock(&self.shared.queues).len()
+    }
+
+    /// Marks `eid` synced and gives it a complaint upload retry, as a live session would.
+    #[cfg(feature = "test-hooks")]
+    pub fn mark_session_state(&self, eid: ElectionId) {
+        lock(&self.shared.synced).insert(eid);
+        let at = tokio::time::Instant::now();
+        lock(&self.shared.upload_retry).insert((eid, [0; 32]), (1, at));
+    }
+
+    /// The session's `synced` and upload retry entries of `eid`.
+    #[cfg(feature = "test-hooks")]
+    pub fn session_entries(&self, eid: &ElectionId) -> usize {
+        let synced = usize::from(lock(&self.shared.synced).contains(eid));
+        synced
+            + (lock(&self.shared.upload_retry).keys())
+                .filter(|(e, _)| e == eid)
+                .count()
     }
 
     /// Queues a push on its election's queue as the session reader does (never waits, the

@@ -26,6 +26,8 @@ use crate::error::HubError;
 
 mod queue;
 pub use queue::*;
+mod retention;
+pub use retention::*;
 
 pub const HUB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS wardens (
@@ -452,6 +454,26 @@ pub enum HubStoreError {
     /// A commit would log a package cast before its voter's latest logged one.
     #[error("package cast before its voter's latest logged one ({min})")]
     CastAtBehind { digest: Digest, min: u64 },
+    /// Another process holds the data directory's lock.
+    #[error("{0}")]
+    InUse(String),
+}
+
+/// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
+/// open): a running hub and the offline commands exclude each other.
+pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, HubStoreError> {
+    let in_use = |e: &dyn std::fmt::Display| {
+        HubStoreError::InUse(format!("data directory {} is in use: {e}", dir.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| in_use(&e))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| in_use(&"a hub is running there"))?;
+    Ok(file)
 }
 
 /// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot
@@ -504,18 +526,20 @@ pub fn package_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`. Versions 16 and 17 are migrated on open; any
+/// Schema version kept in `PRAGMA user_version`. Versions 16 to 18 are migrated on open; any
 /// other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 18;
+pub const HUB_SCHEMA_VERSION: i64 = 19;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
-/// [`HUB_SCHEMA`], [`HUB_SCHEMA_17`] and [`HUB_SCHEMA_18`]; a version 16 or 17 file is migrated
-/// in the same transaction that reads its version, so a failure leaves it as it was; any other
-/// version is refused.
+/// [`HUB_SCHEMA`] and [`HUB_SCHEMA_17`] to [`HUB_SCHEMA_19`]; a version 16 to 18 file is
+/// migrated in the same transaction that reads its version, so a failure leaves it as it was;
+/// any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
-    // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
+    // Both take effect only on a new file, before WAL: 16 KiB pages suit the large package
+    // rows, and `--vacuum` switches an older file to incremental auto-vacuum.
     conn.pragma_update(None, "page_size", 16384)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // Zeroing freed pages costs writes; the deletion of an election's ciphertexts turns it on
@@ -533,15 +557,22 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             tx.execute_batch(HUB_SCHEMA)?;
             tx.execute_batch(HUB_SCHEMA_17)?;
             tx.execute_batch(HUB_SCHEMA_18)?;
+            tx.execute_batch(HUB_SCHEMA_19)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         16 => {
             migrate_16_to_17(&tx)?;
             migrate_17_to_18(&tx)?;
+            migrate_18_to_19(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         17 => {
             migrate_17_to_18(&tx)?;
+            migrate_18_to_19(&tx)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        18 => {
+            migrate_18_to_19(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -554,6 +585,13 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     // No session survives a restart.
     tx.execute("UPDATE warden_seen SET connected_since = NULL", [])?;
     tx.commit()?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL {
+        tracing::warn!(
+            auto_vacuum = mode,
+            "hub.db does not give purged space back; run `wardens-hub --vacuum` once, offline"
+        );
+    }
     // Before anything is served: the ciphertexts of elections already terminal are deleted,
     // whatever stopped an earlier run before it did (idempotent).
     erasing(&mut conn, |tx| {
@@ -2496,10 +2534,20 @@ pub fn log_entries(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    log_entries_from(conn, eid, 0)
+}
+
+/// The log entries with `batch_no >= from` (`GET /log?from=`), in order.
+pub fn log_entries_from(
+    conn: &Connection,
+    eid: &ElectionId,
+    from: u32,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
     let mut stmt = conn.prepare(
-        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no",
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 ORDER BY batch_no",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+    let rows = stmt.query_map(params![eid.as_slice(), from], |r| {
         Ok((
             r.get::<_, u32>(0)?,
             r.get::<_, Vec<u8>>(1)?,
@@ -2827,6 +2875,19 @@ pub fn partials(conn: &Connection, eid: &ElectionId) -> Result<Vec<PartialResult
         out.push(decode(&r?)?);
     }
     Ok(out)
+}
+
+/// Committee indexes with a stored partial, abstain or rejected partial: they answered the tally.
+pub fn tally_answers(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<std::collections::BTreeSet<u8>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT idx FROM partials WHERE election_id = ?1 UNION SELECT idx FROM abstains
+         WHERE election_id = ?1 UNION SELECT idx FROM rejected_partials WHERE election_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Stored abstains, `ORDER BY idx`.

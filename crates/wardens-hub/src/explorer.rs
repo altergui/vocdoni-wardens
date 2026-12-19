@@ -60,6 +60,7 @@ pub fn router() -> Router<AppState> {
         .route("/wardens", get(wardens))
         .route("/wardens/{wardenId}", get(warden))
         .route("/search", get(search))
+        .route("/metrics", get(metrics))
         .route("/openapi.json", get(openapi_json))
         .method_not_allowed_fallback(|| async {
             ExplorerError::new(Code::MethodNotAllowed, "the explorer serves GET only")
@@ -87,6 +88,20 @@ fn json<T: Serialize>(v: &T) -> Answer {
 
 fn election_id(v: &str) -> Result<[u8; 32], ExplorerError> {
     hex32_param("electionId", v)
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/metrics",
+    tag = "hub",
+    responses(
+        (status = 200, description = "Ingest metrics since this hub started, from memory: the last 64 batches' phase times, each committee member's custody offers (time queued on its session, time writing, bytes) and acks, and the last minute's totals", body = crate::metrics::MetricsView),
+        (status = 400, description = "A query parameter was given", body = ErrorBody),
+    )
+)]
+async fn metrics(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    json(&app.metrics.view())
 }
 
 #[utoipa::path(
@@ -231,6 +246,7 @@ async fn election(
                 excluded_count: sql::excluded(c, &eid)?.map(|x| x.len() as u64),
                 complaint_count: sql::complaint_count(c, &eid)?,
                 timeline,
+                pruned: e.purged,
             })
         })
         .await?;
@@ -688,6 +704,7 @@ pub fn openapi_document() -> String {
         wardens,
         warden,
         search,
+        metrics,
         openapi_json
     ),
     components(schemas(ErrorBody))

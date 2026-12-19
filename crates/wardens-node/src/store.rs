@@ -227,22 +227,55 @@ pub enum StoreError {
     /// The election's seed is destroyed and its own ciphertexts deleted: none is written again.
     #[error("election {0:?} is destroyed: no ciphertext of it is stored")]
     Destroyed(ElectionId),
+    #[error("vacuum refused: {0}")]
+    Vacuum(String),
+    /// Another process holds the data directory's lock.
+    #[error("{0}")]
+    InUse(String),
 }
 
-/// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 14;
+/// Takes the data directory's lock (`<dir>/lock`, an exclusive `flock` held while the file is
+/// open): a running warden and the offline commands exclude each other.
+pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, StoreError> {
+    let in_use = |e: &dyn std::fmt::Display| {
+        StoreError::InUse(format!("data directory {} is in use: {e}", dir.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| in_use(&e))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| in_use(&"a warden is running there"))?;
+    Ok(file)
+}
+
+/// Schema 15: `purged` is set once the public data of a destroyed election is deleted
+/// (SPEC.md "Secrets and backups").
+pub const NODE_SCHEMA_15: &str =
+    "ALTER TABLE elections ADD COLUMN purged INTEGER NOT NULL DEFAULT 0 CHECK (purged IN (0, 1));";
+
+/// Schema version kept in `PRAGMA user_version`. Version 14 is migrated on open; any other is
+/// refused.
+pub const NODE_SCHEMA_VERSION: i64 = 15;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration). The own
+/// file gets [`NODE_SCHEMA`] and [`NODE_SCHEMA_15`]; a version 14 file is migrated in the
+/// transaction that reads its version; any other version is refused and left as it is. The own
 /// ciphertexts of elections already destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
+    // Takes effect only on a new file, before WAL; `vacuum` switches an older one.
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // Zeroing freed pages costs writes; the deletion of an election's own ciphertexts turns it
     // on for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // A checkpointed WAL is truncated back to this size.
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
@@ -250,16 +283,30 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
         NODE_SCHEMA_VERSION => {}
         0 if empty => {
             tx.execute_batch(NODE_SCHEMA)?;
+            tx.execute_batch(NODE_SCHEMA_15)?;
+            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
+        }
+        14 => {
+            tx.execute_batch(NODE_SCHEMA_15)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
+            // A new file would lose the seeds of the live elections (start-up destroys a seed
+            // without an election row).
             return Err(StoreError::Schema(format!(
-                "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION}); \
-                 start from a new data directory"
+                "version {v} is not supported (this build reads versions 14 and \
+                 {NODE_SCHEMA_VERSION}); keep this warden.db and run a build that reads it"
             )));
         }
     }
     tx.commit()?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL {
+        tracing::warn!(
+            auto_vacuum = mode,
+            "warden.db does not give purged space back; run `warden vacuum` once, offline"
+        );
+    }
     erasing(&mut conn, |tx| {
         for table in ["own_cts", "quarantine_cts"] {
             tx.execute(
@@ -308,6 +355,84 @@ fn erasing<T>(
         tracing::warn!(error = %e, "secure_delete left on after a ciphertext deletion");
     }
     out
+}
+
+/// `warden downgrade-schema`, warden stopped: takes a version 15 file back to 14 in one
+/// transaction, so the previous release opens it; a purged election is purged again (at once).
+pub fn downgrade_to_14(path: &std::path::Path) -> Result<(), StoreError> {
+    let mut conn = Connection::open(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != NODE_SCHEMA_VERSION {
+        return Err(StoreError::Schema(format!(
+            "version {version}: only a version {NODE_SCHEMA_VERSION} file goes back to 14"
+        )));
+    }
+    tx.execute_batch("ALTER TABLE elections DROP COLUMN purged; PRAGMA user_version = 14;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Upper bound of the WAL file after a checkpoint, in bytes (as the hub's).
+pub const JOURNAL_SIZE_LIMIT: i64 = 256 * 1024 * 1024;
+
+/// `PRAGMA auto_vacuum` value of incremental mode.
+pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// File sizes, in bytes, before and after [`vacuum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vacuumed {
+    pub before: u64,
+    pub after: u64,
+}
+
+/// Offline one-off: switches the file to incremental auto-vacuum and rewrites it, with the
+/// temporary copy on the data volume (SPEC.md "Secrets and backups"). Refused while an election
+/// holds a seed (the copy would hold its own ciphertexts) or with less free space than twice the file.
+pub fn vacuum(path: &std::path::Path) -> Result<Vacuumed, StoreError> {
+    let refuse = |why: String| StoreError::Vacuum(why);
+    let conn = open(path)?;
+    let live: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM elections WHERE secrets_destroyed = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    if live > 0 {
+        return Err(refuse(format!("{live} elections still hold a seed")));
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let before = size(path);
+    let stat = rustix::fs::statvfs(dir).map_err(|e| refuse(format!("free space: {e}")))?;
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    if free < before.saturating_mul(2) {
+        return Err(refuse(format!(
+            "{free} bytes free, {} needed (twice the file)",
+            before.saturating_mul(2)
+        )));
+    }
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| refuse("data dir is not UTF-8".into()))?;
+    conn.execute_batch(&format!(
+        "PRAGMA temp_store_directory = '{}'",
+        dir.replace('\'', "''")
+    ))?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    conn.execute_batch("VACUUM")?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL {
+        return Err(refuse(format!("auto_vacuum is {mode} after VACUUM")));
+    }
+    drop(conn);
+    Ok(Vacuumed {
+        before,
+        after: size(path),
+    })
 }
 
 /// Refuses, in the caller's transaction, to write a ciphertext of a destroyed election: a delayed
@@ -931,6 +1056,105 @@ pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), Sto
         }
         Ok(())
     })
+}
+
+/// Elections whose seed is destroyed and whose public data is not purged yet.
+pub fn unpurged(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    ids(
+        conn,
+        "SELECT election_id FROM elections WHERE secrets_destroyed = 1 AND purged = 0
+         ORDER BY election_id",
+    )
+}
+
+/// Packages, with their public bytes (about 52 KB each), one purge transaction deletes at most.
+pub const PURGE_PACKAGES: u32 = 1024;
+
+/// The purge deletes, in this order, at most `limit` rows of each statement per transaction
+/// (`None`: every row of the election, a few per batch).
+const PURGE: [(&str, Option<u32>); 5] = [
+    (
+        "DELETE FROM packages WHERE rowid IN
+         (SELECT rowid FROM packages WHERE election_id = ?1 LIMIT ?2)",
+        Some(PURGE_PACKAGES),
+    ),
+    (
+        "DELETE FROM batches WHERE election_id = ?1; DELETE FROM acks WHERE election_id = ?1",
+        None,
+    ),
+    (
+        "DELETE FROM quarantine WHERE rowid IN
+         (SELECT rowid FROM quarantine WHERE election_id = ?1 LIMIT ?2)",
+        Some(256),
+    ),
+    (
+        "DELETE FROM complaints WHERE rowid IN
+         (SELECT rowid FROM complaints WHERE election_id = ?1 LIMIT ?2)",
+        Some(16),
+    ),
+    (
+        "DELETE FROM census WHERE election_id = ?1 AND voter_id IN
+         (SELECT voter_id FROM census WHERE election_id = ?1 LIMIT ?2)",
+        Some(65536),
+    ),
+];
+
+/// One transaction of the purge of a destroyed election (SPEC.md "Retention"), `secure_delete`
+/// off: the next chunk of [`PURGE`], or, once nothing is left, the `purged` flag. Returns whether
+/// the election is purged. The `elections` row and the publish-once rows stay.
+pub fn purge_step(conn: &mut Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !secrets_destroyed(&tx, eid)? {
+        return Err(StoreError::Corrupt(
+            "purge of an election whose seed is kept",
+        ));
+    }
+    for (sql, limit) in PURGE {
+        let mut deleted = 0;
+        for one in sql.split_terminator(';') {
+            deleted += match limit {
+                Some(n) => tx.execute(one, params![eid.as_slice(), n])?,
+                None => tx.execute(one, params![eid.as_slice()])?,
+            };
+        }
+        if deleted > 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+    }
+    tx.execute(
+        "UPDATE elections SET purged = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Bytes one `incremental_vacuum` step gives back at most.
+pub const VACUUM_STEP_BYTES: i64 = 16 * 1024 * 1024;
+
+/// One bounded `incremental_vacuum` step; returns the pages freed (0 when the free list is
+/// empty or the file is not in incremental mode).
+pub fn vacuum_step(conn: &Connection) -> Result<i64, StoreError> {
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if mode != AUTO_VACUUM_INCREMENTAL || free == 0 {
+        return Ok(0);
+    }
+    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let n = (VACUUM_STEP_BYTES / page.max(1)).clamp(1, free);
+    let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({n})"))?;
+    let mut rows = stmt.query([])?;
+    // Each step of the statement frees one page.
+    while rows.next()?.is_some() {}
+    Ok(n)
+}
+
+/// `wal_checkpoint(TRUNCATE)`; `false` when a reader kept the WAL from truncating.
+pub fn truncate_wal(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    })? == 0)
 }
 
 /// Least room for uncommitted validated packages per election (SPEC.md "Admission-time

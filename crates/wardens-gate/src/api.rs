@@ -180,6 +180,24 @@ async fn ready_election(s: &State, eid: &ElectionId) -> Result<ElectionInfo, Gat
             "the election is not open",
         ));
     }
+    // Its `end` bounds what the gate keeps of it (SPEC.md "Retention"): the organizer signed it,
+    // and the gate serves nothing past it, so a swept election is never served again.
+    if p.verify_create_sig(&info.organizer_sig).is_err() {
+        return Err(GateError::bad(
+            "wrong_election",
+            "the params are not signed by the organizer",
+        ));
+    }
+    if (s.clock)() > p.end {
+        return Err(GateError::new(
+            409,
+            "election_not_ready",
+            "the election is not open",
+        ));
+    }
+    if let Err(e) = s.store.note_election(eid, p.end) {
+        return Err(GateError::store(e));
+    }
     Ok(info)
 }
 
@@ -485,7 +503,7 @@ fn address_hash(email: &str) -> String {
 }
 
 /// Year, month and day of a day count since 1970-01-01 (H. Hinnant's civil_from_days).
-fn civil_date(days: u64) -> (u64, u64, u64) {
+pub(crate) fn civil_date(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z - era * 146_097;

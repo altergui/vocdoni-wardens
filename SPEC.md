@@ -387,9 +387,10 @@ configured or extended, runs past it. The timers are hub flags:
 | `ready_deadline` | 30 min | Verified: from entering `Closing`, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `proving_slots` × this / `t_p` complaints in it, counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#155-limits)) |
 | `quarantine_timeout` | 2 min | Verified: a package held after a custody NACK without a valid complaint for this long is offered again; one not logged backs off, doubling up to 16 times this. The close waits for held packages up to `tally_deadline` after the close request or the scheduled end |
 | `nack_grace` | 10 s | Verified: after a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
+| `straggler_grace` | 1 s | Unverified: after a custody quorum, the longest wait for the other connected wardens (`--straggler-grace-ms`, 0 allowed). No NACK can come, so the batch does not wait `nack_grace`; the short wait keeps a slightly slower warden in the certificates and in step, where a commit at q would let it fall a batch further behind each round. A connected warden missing from `silent_batches` (3) certificates in a row is logged at `warn` once and no longer waited for until it answers in time |
 | `reconnect_grace` | 30 s | Verified close: a disconnected warden counts as down this long after its last message. Verified admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Verified close: progress keeps a warden waited for only if its count went down within this |
-| `partial_grace` | 10 s | Unverified: extra wait for more partial sums after the θ-th arrives. A verified election finishes on the θ-th valid aggregate |
+| `partial_grace` | 60 s | Unverified: after the θ-th valid partial sum the hub finishes as soon as every committee member has a stored partial, abstain or refused partial, or has been disconnected for longer than `reconnect_grace` (after a hub restart every member counts as connected for that long); otherwise at the θ-th's time plus the larger of `partial_grace` and twice the time from the freeze to the θ-th partial, never past the tally deadline. The later partials cross-check the result (`Consistent` instead of `NoCrossCheck`). The hub logs the grace used, the members waited for and the partial count. A verified election finishes on the θ-th valid aggregate |
 | `tally_deadline` | 1 h | From entering `Closing` until a result exists, never past `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first. A close request that waits for held packages enters `Closing` later, so the result can come up to twice this after the request. It bounds the wardens' re-opening of the counted set ([Lattice code](#142-lattice-code)), the acks and the aggregate checks; it SHOULD stay above `ready_deadline` plus that time. The organizer can extend it, up to `MAX_TALLY_DEADLINE` (24 h) |
 
 The hub does not check the SHOULDs above; the operator sets the timers consistently.
@@ -548,12 +549,14 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 18 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`) |
-| `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
+| `HUB_SCHEMA_VERSION` | 19 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times; 18 adds the ingest queue (`ingest_queue`, `ingest_refused`); 19 adds the purge time (`elections.purged_at`) and lets the purge delete what it takes, of terminal elections only |
+| `NODE_SCHEMA_VERSION` | 15 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`); 15 adds the purge flag of each election (`elections.purged`) |
 
-A binary refuses a database of any other schema version, so a new release starts from a new data
-directory, except that the hub migrates a version 16 or 17 file to 18
-([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
+A binary refuses a database of any other schema version and leaves it untouched. The hub migrates
+a version 16 or 17 file to 18 and the warden a version 14 file to 15, each in the transaction that
+reads the version ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)). A
+warden's database MUST NOT be replaced while it holds a live election: at start-up a seed without
+an election row is destroyed.
 
 ### 4.2 Hashing and domain separation
 
@@ -836,9 +839,19 @@ What a warden does when it comes back:
 
 - It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
   100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
-- During voting it catches up. It downloads the log and the batches it missed from the hub (the
-  public form), and before storing anything it checks the key set, the chain of log heads, every
-  certificate and the bytes of every batch against `D_b`. Its own ciphertext of each package comes
+  A poll that cannot reach the hub is logged at `debug` for the first five in a row of an
+  election, then at `warn` on the sixth and every 20th after; an election whose seed is
+  destroyed is never polled.
+- During voting it catches up. It asks for the log entries after its own
+  (`GET /v1/elections/{id}/log?from=<local count>`) and downloads the batches it missed from the
+  hub (the public form), and before storing anything it checks the key set, the chain of log heads
+  from its own head, every certificate and the bytes of every batch against `D_b`. A batch it holds
+  pending whose `D_b` and previous head match the verified entry is committed from its own bytes,
+  with no download. A hub that ignores `from` answers the whole log, which the warden accepts once
+  its prefix equals the local log; a suffix that does not start at the local count and head is
+  refused. A warden already synced on its session that is a few batches behind (at most 3) waits
+  once for the `BatchCommitted` push, at most `commit_wait` (60 s, twice the default
+  `ack_timeout`), then fetches the entries; a fresh session fetches at once. Its own ciphertext of each package comes
   over its authenticated session and must hash to the package's `cd_i`; a missing or wrong one
   stores nothing of that batch, blames no voter, and the next poll asks again
   ([Custody](#25-custody)). It sends no ack for batches that are already in the log, and it acks
@@ -880,7 +893,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Have a warden blame a voter for a ciphertext the hub altered, swapped or withheld | A warden checks the count of its own ciphertexts and `H("kem-ct", ct_i) = cd_i` before it opens, stores or caches anything; a mismatch is the hub's fault, refused without a NACK, report or complaint ([Custody](#25-custody)) |
 | Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
 | Swap in its own wardens or KEM keys, or another committee, θ or census | Voters and wardens verify the key set against their local list, and the params against the organizer's signature: the hub cannot pick another committee even from the trusted list. A warden also checks that the set holds its own key |
-| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
+| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match (until the purge after its seed destruction, [Retention](#137-retention)). A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
 | Close an election before its end, or poison a warden's manifest binding | A warden accepts a close only with the organizer's signed close request, issued from `start` on and at most `CLOCK_SKEW` ahead of its clock, or from `end − 60 s` on, and binds a manifest only once its own log reaches it. A close signed before `start` is never valid, so an old close cannot be replayed |
 | Make a warden destroy its seed while the election can still be tallied | A terminal state destroys a seed only after an authorized close (accepted here, signed by the organizer, or from `end − 60 s`), or past `end + MAX_TALLY_DEADLINE` |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it accepts. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
@@ -971,8 +984,27 @@ envelopes and the header `wardens-protocol: 11`; without it, or with another val
 nothing. The hub then checks, cheapest first: the election takes ballots now (`ready`, no
 organizer close, `start <= now < end`), the election's and the hub's queue caps from counts it
 keeps in memory (503 `Busy` with a random 2-5 s `Retry-After` over a cap, before the body is
-decoded), the body caps of [Limits](#155-limits), the envelope count, and the election's queue
-cap again with that count, so a request the queue has no room for costs no signature check. The
+decoded), the body caps of [Limits](#155-limits), the path's election id and the envelope count
+from the first bytes of the body, and the election's queue cap again with that count, so a request
+the queue has no room for costs no signature check. The id and the count are read under a 64 KiB
+share of the body budget within 10 s; a wrong id, a count of 0 (`EmptyBatch`) or one over
+`max_batch` (413 `BatchTooLarge`) is answered without taking the budget for the rest (a body that
+passes gives its share back before it waits for its whole declared length, so two large bodies
+never hold each other's room), whose bytes
+are read and dropped (while they keep coming at least every 500 ms, within `body_read_timeout`),
+so an HTTP/1 client still uploading reads the answer rather than a reset.
+
+**Close-time admission.** Within `--close-guard-secs` (300 s) of the scheduled `end`, a request is
+refused 503 `Busy` when the election's queued and offered rows plus its envelopes exceed
+`c × (end + close_drain − now − t_batch)`: `c` is the rows the election logged per second over its
+current busy period (from the earlier of its previous commit, when a batch formed within a second
+of it, and the batch's formation), at least `--close-guard-floor` (20/s), and `t_batch` its last
+custody round. Before a batch is logged after start-up there is no `c` and nothing is refused.
+The same cap is checked in the enqueue transaction, so concurrent requests cannot pass it
+together, and the `Retry-After` of a refused batch never points past `end`. It is best effort: a
+slower round, the shared capacity of other elections or an organizer's early close (not
+predicted) can still leave rows to the drain, which then refuses them `ElectionClosed` after the
+voter got a 202. The
 counts follow every enqueue and every worker transaction that takes rows out of the queue, and are
 read again every second while a queue is at a cap. Each envelope whose
 header names this election and whose key matches its voter id is looked up by its package digest
@@ -1042,7 +1074,7 @@ After three refused offers of one batch only its first half is offered, the seco
 three times alone is refused `CustodyRefused` and logged at `error` with the wardens' last
 refusal. Each new composition backs off from 1 s again. So, whatever the backlog, an envelope the
 committee refuses keeps the others out for at most `3 × (ceil(log2 max_batch) + 1)` failed offers
-(30 at 512), each composition backing off from 1 s.
+(33 at 1,024), each composition backing off from 1 s.
 
 **Close.** The election stops taking ballots at the first of: the organizer's close accepted, `now
 >= end`. From then the enqueue transaction refuses every request (`NotOpen`), and the trigger
@@ -1056,10 +1088,13 @@ held packages as before.
 
 **Status.** `GET /v1/elections/{id}/packages/{digest}` answers, in this order: `Logged`, then
 `Quarantined` or `Rejected`, then `Queued { seq, ahead, since_ms, retry_after_ms, blocked }`, then
-`Refused { error, at_ms }`, else `Unknown`, all read in one snapshot, so a ballot that moves from
+`Refused { error, at_ms }`, else `Unknown` (for a terminal election whose records were purged,
+`Unknown` means "not logged, hence not counted": refusal and quarantine records are not kept,
+[Retention](#137-retention)), all read in one snapshot, so a ballot that moves from
 the queue to the log or the quarantine meanwhile is never `Unknown`. `ahead = seq - queue_head` is an upper bound (rows
 refused in between are counted) read from two rows, so no status query scans the queue;
-`retry_after_ms` is one second per batch ahead, 1 to 10 s; `blocked` is `Committee` while fewer
+`retry_after_ms` is one second per batch ahead (counted at the size of the election's last formed
+batch, else `max_batch`), 1 to 10 s; `blocked` is `Committee` while fewer
 than q members are connected and `HeldCaps` as above. Only the worker writes `ingest_refused`, and
 only for rows that were queued.
 
@@ -1091,8 +1126,9 @@ The hub-wide cap counts `bytes`, the public form only: the ciphertexts and the l
 ballot take more on disk, and the 2 GiB floor is the disk guard: below it every submission is
 `Busy`, logged at `error`. Over any of these a request is `Busy` and stores nothing.
 
-**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 17` refuses while any row is queued,
-then drops what schema 18 added and sets version 17, for a hub of protocol 10 with wardens of
+**Rollback.** `wardens-hub --data-dir <dir> --downgrade-schema 18` takes a version 19 file back
+to 18 ([Retention](#137-retention)); then `--downgrade-schema 17` refuses while any row is queued,
+drops what schema 18 added and sets version 17, for a hub of protocol 10 with wardens of
 protocol 10 ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ## 7. Verified mode
@@ -2330,10 +2366,11 @@ body is a fixed template that quotes the title only
 when it holds no `://`, no `www.` and no `.` before a letter (else it says "an election"), also
 says when voting closes (the params' `end`, UTC), and ends with why the mail came and the `MAIL_ABUSE_CONTACT`. Mail goes through Resend
 (`RESEND_API_KEY` and `MAIL_FROM`, a `text` part only, so click tracking rewrites no link) or, for
-tests, `--mail-outbox <dir>` (one file per mail, a warning at start); the two exclude each other,
+tests, `--mail-outbox <dir>` (one file per mail, a warning at start; refused without `--dev`); the
+two exclude each other,
 and with neither `/config.mail` is false and invitations answer `mail_disabled`. Seeds are held
 in memory only; the store keeps a hash (SHA-256 of the lowercased address) of each invited
-address, not the address. The gate never logs a request body, a seed or a link.
+address, not the address, until the election's data is deleted ([Retention](#137-retention)). The gate never logs a request body, a seed or a link.
 
 Every route but `/health` takes a token of the client's bucket (`--burst`, `--per-minute`); bodies are capped
 at 64 KiB. The client is the socket peer, or with `--client-ip-header <name>` that header's last
@@ -2364,9 +2401,10 @@ for wardens and SDK clients.
 
 Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, requests get 503
 `Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
-`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
-and `--partial-grace-secs`. The ingest queue has `--max-batch`, `--batch-fill`,
-`--batch-linger-ms`, `--close-drain-secs`, `--admission-wait-ms`, `--max-queued-ballots`,
+`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`,
+`--partial-grace-secs` and `--straggler-grace-ms`. The ingest queue has `--max-batch`, `--batch-fill`,
+`--batch-linger-ms`, `--close-drain-secs`, `--close-guard-secs`, `--close-guard-floor`,
+`--admission-wait-ms`, `--max-queued-ballots`,
 `--max-queued-bytes`, `--max-queue-bytes-total` and `--max-queued-per-voter` ([Ingest
 queue](#65-ingest-queue)); `--max-queued-batches`, `--batch-queue-wait-ms` and
 `--max-batch-waiters` are accepted and ignored with a warning, for one release. `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
@@ -2378,17 +2416,28 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 18 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. The
-exceptions are the hub's versions 16 and 17, which both hub binaries migrate on open, in the
+Both databases carry a schema version (`PRAGMA user_version`: 19 for the hub, 15 for a warden),
+and a binary refuses any other version and leaves the file as it is. Both warden binaries migrate
+a version 14 file on open, in the transaction that reads the version, by adding the `elections`
+column `purged` (version 15); a warden's database is never replaced by a new one while it serves a
+live election. To go back, stop the warden and run `warden downgrade-schema --data-dir <dir>`
+(both warden binaries): one transaction drops `purged` and sets version 14, which the previous
+release opens; a purged election is purged again, at once, after the next upgrade. A running hub or warden
+holds an exclusive lock on `<data-dir>/lock`; `--vacuum`, `--downgrade-schema`, `warden vacuum`
+and `warden downgrade-schema` refuse while it is held, and so does a second process on the same
+directory. The hub's versions 16 to 18 are migrated by both hub binaries on open, in the
 transaction that reads the version. From 16 they add the tables `election_metadata`,
 `election_events`, `election_wardens` and `warden_seen` and the index `log_packages(election_id,
 cast_at)` and fill `election_wardens` from each stored election's params (version 17); from 17
 they add the tables `ingest_queue` and `ingest_refused` with their indexes and triggers and the
-`elections` columns `next_seq`, `queue_head`, `queued_rows` and `queued_bytes` (version 18). No
-other table changes, and a failure leaves the file as it was. An older binary refuses a version 18
-file; `wardens-hub --data-dir <dir> --downgrade-schema 17` takes it back to 17 in one transaction,
-and is refused while any envelope is queued ([Ingest queue](#65-ingest-queue)). No backup is
+`elections` columns `next_seq`, `queue_head`, `queued_rows` and `queued_bytes` (version 18); from
+18 they add the `elections` column `purged_at` and replace the `no_delete` triggers of
+`quarantine`, `complaints`, `readys`, `ready_entries` and `rejected_partials` with ones that allow
+deleting the rows of a terminal election, except a complaint a frozen Ready lists (version 19). No
+other table changes, and a failure leaves the file as it was. An older binary refuses a newer file;
+`wardens-hub --data-dir <dir> --downgrade-schema 18` takes a version 19 file back to 18 (what a
+purge deleted stays deleted), and `--downgrade-schema 17` an 18 file to 17, each in one
+transaction, the latter refused while any envelope is queued ([Ingest queue](#65-ingest-queue)). No backup is
 restored for it ([Secrets and backups](#154-secrets-and-backups)). A new hub database uses 16 KiB
 pages, and the hub truncates its WAL back to 256 MiB after a checkpoint (`journal_size_limit`). The protocol version (11), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
@@ -2452,6 +2501,13 @@ residual bound under [Proven complaints](#10-proven-complaints).
 
 ### 13.4 Sizing under load
 
+- The hub measures its ingest (`GET /explorer/v1/metrics`). Per batch: the milliseconds from its
+  formation to the offer encoded, to the offer handed to every member's session, to the first
+  ack, to the q-th ack and to the commit, and its ack count. Per committee member and offer: the
+  bytes, the time the offer waited in the member's session queue before its first byte was written
+  and the time writing it, and the member's acks. A slow hub link shows as writing time for every
+  member; one slow session as queue time for one member only. Each batch is logged at `debug`,
+  and the totals of each minute at `info`.
 - A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
   the batch size, and one more signature for each complaint upload and progress report. One warden acks at most about `cores / 0.12` batches per second across all its
   elections, so use large batches (256 or more) and give each warden its own machine.
@@ -2497,19 +2553,20 @@ a hub test fails when the two differ and when a route is missing from it.
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
 | `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), and the `timeline` |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, the ingest queue's row count (`queuedCount`) and the age of its oldest row (`oldestQueuedAgeMs`), the `timeline`, and `pruned`: true once the election's purge ran, when the quarantined and complaint counts read what is kept, not what happened ([Retention](#137-retention)) |
 | `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
 | `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
-| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected`, `queued`, `refused` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof; a queued one adds `position` (at most this many queued before it) and `since`, a refused one its `reason` and `at`, nothing of the queued row ([Ingest queue](#65-ingest-queue)) |
+| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected`, `queued`, `refused` or `unknown` (an unknown digest in a known election is a 200; in a purged one, `unknown` is every package the log does not hold). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof; a queued one adds `position` (at most this many queued before it) and `since`, a refused one its `reason` and `at`, nothing of the queued row ([Ingest queue](#65-ingest-queue)) |
 | `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
 | `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (when the hub last recorded this warden: now while connected, else the end of its last session, or its start if the hub stopped uncleanly; `null` if never seen). Informational; never a trust anchor |
 | `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
+| `/metrics` | Ingest metrics of this hub since it started, from memory ([Sizing under load](#134-sizing-under-load)): the last 64 batches' phase times, each committee member's totals and last 64 custody offers, and the last minute's totals |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
 header and each `cd_i` are read out of the stored package by byte range, and the `cts` table is
@@ -2673,6 +2730,80 @@ The `docker/` directory holds the images and compose files of a test network:
 The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
 puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)).
+
+### 13.7 Retention
+
+Once an election no longer needs a party, the party deletes what the audit does not need, at
+once and from memory too; nothing is kept for a grace period.
+
+A warden. Seed destruction ([Secrets and backups](#154-secrets-and-backups)) is one transaction
+that records it and deletes the warden's own ciphertexts and its validated packages with
+`secure_delete` on, followed by the erasure of the seed file. The public data of the election is
+deleted in a separate step that never delays or fails the first: a purge task, woken after every
+destruction (a terminal push or poll, the expiry at `end + MAX_TALLY_DEADLINE`, start-up) and
+every 60 s, deletes the election's `packages` with their public bytes, `batches`, `acks`,
+`quarantine`, `complaints` and `census` once the seed file is gone as well, with `secure_delete`
+off, in transactions of at most 1,024 packages (about 52 MiB), 16 complaints (about 40 MB) or
+one chunk of the smaller tables, and releases the database
+between them, so the custody of other elections goes on. Its last transaction sets
+`elections.purged`; a purge cut short resumes at the next start-up or pass. The `elections` row
+and the publish-once rows (`tally_manifest`, `tally_exclusion`, `exclusion_report`,
+`tally_output`, `freeze_ack`, a few KB) stay: they stop the warden from acting on the election
+again or signing a second, different message. A destroyed election is at no manifest: a
+`TallyStart` for it is refused (`InvalidState`) before its purged log is read, so the warden never
+binds a manifest or signs a report over an empty log. The warden then gives the space back by
+`incremental_vacuum` steps of at most 16 MiB, logging any step over 1 s, and truncates its WAL;
+each pass does so while the free list is not empty, so a stop between a purge and its vacuum
+loses nothing.
+The session forgets the election's entries when its worker is released and when it is purged.
+After the purge a warden holds no ballot data of the election, and no longer re-derives the log
+head from its own copy: the hub's archive is the only copy ([What the hub can and cannot
+do](#63-what-the-hub-can-and-cannot-do)).
+
+The hub keeps everything an audit of the election needs. Its terminal transaction is unchanged
+(it deletes the ciphertexts and the queue with `secure_delete` on). The purge runs after it, in
+its own task: at once after each terminal transaction, at start-up once the hub serves (which
+also purges the elections that ended before schema 19) and every 60 s. In transactions of at most
+about 64 MiB with `secure_delete` off, each one job of the single writer so other elections'
+writes go in between, it deletes the election's `ingest_refused` rows, every `quarantine` row, the
+`complaints` no frozen Ready lists, the `ready_entries` of Readys not frozen, and `running_sums`;
+for a `Finished` election also the Readys and exclusion reports not frozen, the `rejected_partials`
+and the `warden_flags`. A `Failed` election keeps those, which show which warden was missing.
+Kept: `elections`, `election_keys`, `census`, `log_entries`, `log_packages`, `log_voters`,
+`log_proofs` (ballot proofs), `manifests`, `exclusion_sets`, frozen exclusion reports and Readys
+with their entries, the complaints they list, `freezes`, `counted_tree`, `freeze_acks`,
+`partials`, `abstains`, `results`, `election_metadata`, `election_events` and `election_wardens`;
+`wardens` and `warden_seen` are not per election. The last transaction sets
+`elections.purged_at`; `incremental_vacuum` steps of at most 16 MiB, each its own writer job
+(one over 1 s is logged), then a WAL truncate give the space back, on every pass while the free
+list is not empty. The time of every terminal
+transaction and purge is logged. Only the `no_delete` triggers of the purged tables are relaxed,
+each to terminal elections, and the complaints trigger still refuses a listed one. New hub files
+are created with incremental auto-vacuum; an older one is switched once, offline, with no
+election between creation and its terminal state, by `wardens-hub --data-dir <dir> --vacuum`
+(the same checks as `warden vacuum`; the verified hub's file too, with the same image). Wardens
+are vacuumed one at a time, never leaving fewer than q + 1 connected for a live election. The
+light receipt check, the full audit with ballot proofs and every explorer route keep working on
+a purged election.
+
+Properties given up after the purge: a rejected ballot can no longer be checked against its
+complaint; warden accountability evidence (strikes, bans, rejected partials, late reports, the
+complaints of packages not excluded) is gone from a finished election; and a ballot the log does
+not hold reads `Unknown` (explorer: `unknown`, with `pruned: true` on the election), whatever refused it, including one refused at the end
+of the close drain after its 202. Nothing deletes a whole election: the hub keeps the audit core
+of every election it ran.
+
+The gate. `gate.db` (schema 2; version 1 is migrated on open) records each election it serves
+with its `end` the first time it serves it, once the organizer's creation signature over the
+params verifies; it serves an election only before that `end`, so an election it forgot is never
+served, and counted, again. The sweep first records, with the `end` the hub serves or else the
+time of the sweep, every election the store holds bindings or mail counters of and has no record
+for (served before schema 2). A sweep every 60 s deletes, in one
+transaction, an election's bindings, its invitation counter, its per-address counters (the address
+hashes) and its record, once `now > end` and the hub reports a terminal state, and in any case once
+`now > end + MAX_TALLY_DEADLINE`, so a hub that is unreachable or no longer knows the election
+delays the deletion by at most 24 h. Before `end` nothing is deleted, whatever the hub says. The
+same sweep deletes the monthly mail counters of past months.
 
 ## 14. Costs and benchmarks
 
@@ -3129,6 +3260,14 @@ This is logical erasure on an ordinary filesystem, plus the best effort of `secu
 remapping, filesystem snapshots, freed WAL blocks and backups are out of scope, so **`secrets/`
 MUST be excluded from backups**, and nobody can verify that a party erased what it held.
 
+New databases are created with `PRAGMA auto_vacuum = INCREMENTAL` (set before the journal mode;
+the store reads it back and logs a warning when a file lacks it), and both bound their WAL to
+256 MiB after a checkpoint (`journal_size_limit`). An existing file created without incremental
+auto-vacuum is switched once, offline, by `warden vacuum --data-dir DIR`: it refuses while an
+election holds a seed, since the copy would hold its own ciphertexts, and unless the data volume
+has twice the file size free; it then sets the mode, runs `VACUUM` with its temporary copy in the
+data directory and truncates the WAL.
+
 **A warden database MUST NOT be restored from a backup during a live election.** The publish-once rule
 relies on the database, and a restored one can sign a second partial sum over a different counted
 set.
@@ -3150,7 +3289,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   census is decoded or any signature verified (`Unauthorized` otherwise). It holds at most 16 live
   elections per organizer and 1,000 in all (`--max-live-elections-per-organizer`,
   `--max-live-elections`); a creation over either cap gets `InvalidState` (409).
-- By default at most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to
+- By default at most 1,024 packages per batch (`max_batch`, `DEFAULT_MAX_BATCH`; at ν = 5 the
+  48 MiB byte cap below binds at about 880 unverified ballots; the simulator raises the hub's limit to
   its `--batch` if that is larger), and never more than 4,096 (`MAX_BATCH_PACKAGES`, which wardens
   enforce whatever the hub's setting); with real ballots the 48 MiB byte cap below binds long
   before either (about 70 ballots of 8 fields at ν = 5 with their proofs). A request is capped
@@ -3163,7 +3303,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. Request
   bodies being read or admitted share a hub-wide budget of 256 MiB (four 64 MiB bodies); a body
   that finds no room within `--admission-wait-ms` (5 s) gets `Busy`. A body not complete within
-  `body_read_timeout` (120 s) of its reservation, whether no byte comes or it trickles in, is
+  `body_read_timeout` (120 s) of its reservation (a batch: of its prefix check), whether no byte
+  comes or it trickles in, is
   refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
   most that long each. A batch for an unknown, finished, failed or not yet open election, or for one
   in key ceremony, closing, tallying or with an organizer close accepted and pending, is refused
@@ -3218,8 +3359,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   10^6 ballots); wardens check it and do not store it. The packages alone take
   about 57 GB at ν = 5 and 183 GB at ν = 16 for 10^6 single-ballot voters, at the hub and at each
   warden.
-- Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB
-  at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
+- A full `GET /log` returns the whole batch log in one response: about 32 KB per batch at q = 4
+  and 128 KB at q = 16; a warden's catch-up asks only for the entries after its own
+  (`?from=`). A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
   q = 16. The SDK's `GET /log` has the same 1 GiB cap, so beyond those counts no one can run the
   full verification; the [light receipt check](#light-receipt-check) reads no log and stays
   available, under its own trust assumption. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.

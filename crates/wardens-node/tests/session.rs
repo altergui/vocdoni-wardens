@@ -428,6 +428,71 @@ async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled(
     handle.kill().await;
 }
 
+/// SPEC.md "Retention": the purge task deletes a destroyed election's data, and the session
+/// keeps no entry of it once its worker is released.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_destroyed_election_is_purged_and_leaves_no_session_entry() {
+    let url = http_server(census_route).await;
+    let handle = run(config("session_purge", url)).await.unwrap();
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 46);
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+    handle.mark_session_state(e.eid());
+    assert_eq!(handle.session_entries(&e.eid()), 2);
+    let db = rusqlite::Connection::open(handle.data_dir.join(wardens_node::DB_FILE)).unwrap();
+    let census = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT COUNT(*) FROM census", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(census(&db) > 0);
+    past_retention(&handle.data_dir);
+    let r = handle
+        .inject_push(HubToWarden::Finished {
+            election_id: e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    wait_queues(&handle, 0).await;
+    timeout(WAIT, async {
+        while db
+            .query_row("SELECT purged FROM elections", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("purged by the purge task");
+    assert_eq!(census(&db), 0);
+    assert_eq!(handle.session_entries(&e.eid()), 0);
+    handle.kill().await;
+}
+
+/// SPEC.md "Secrets and backups": `warden vacuum` and `downgrade-schema` refuse a data
+/// directory a running warden holds, and run once it is gone.
+#[tokio::test]
+async fn the_offline_commands_refuse_a_running_warden() {
+    let url = http_server(census_route).await;
+    let handle = run(config("session_lock", url)).await.unwrap();
+    let dir = handle.data_dir.clone();
+    for r in [
+        wardens_node::vacuum(&dir).map(|_| ()),
+        wardens_node::downgrade_schema(&dir),
+    ] {
+        assert!(
+            matches!(
+                r,
+                Err(NodeError::Store(wardens_node::store::StoreError::InUse(_)))
+            ),
+            "{r:?}"
+        );
+    }
+    handle.kill().await;
+    wardens_node::vacuum(&dir).unwrap();
+}
+
 /// Ruling S7: a full election queue drops the incoming push without waiting (the session
 /// reader never blocks) and memory stays bounded; once drained, pushes are handled again.
 #[cfg(feature = "test-hooks")]
@@ -557,7 +622,7 @@ async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
 }
 
 /// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
-const CEREMONY_SEEDS: [u64; 5] = [40, 41, 42, 44, 45];
+const CEREMONY_SEEDS: [u64; 6] = [40, 41, 42, 44, 45, 46];
 
 /// `GET /census` of the elections of [`CEREMONY_SEEDS`]; anything else is 404.
 fn census_route(path: &str) -> (u16, Vec<u8>) {
@@ -610,6 +675,9 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
                 batch_errors: vec![],
             };
             (404, encode(&e).unwrap())
+        } else if path == format!("{base}/log?from=3") {
+            let log = wardens_protocol::wire::LogResponse { entries: vec![] };
+            (200, encode(&log).unwrap())
         } else if path == format!("{base}/exclusions") {
             let e = ApiError {
                 code: ErrorCode::InvalidState,
@@ -632,5 +700,6 @@ async fn http_hub_api_decodes_bodies_and_maps_errors() {
             ..
         })
     ));
-    assert!(matches!(api.log(&eid()).await, Err(NodeError::Http(_))));
+    assert!(api.log(&eid(), 3).await.unwrap().entries.is_empty());
+    assert!(matches!(api.log(&eid(), 0).await, Err(NodeError::Http(_))));
 }

@@ -122,6 +122,9 @@ async fn verified_tally_and_voter_receipts() {
 
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    // SPEC.md "Retention": every check below, ballot proofs and both receipt checks included,
+    // reads the purged hub.
+    c.wait_purged(&e.id).await;
     let expected = vec![4];
     assert_eq!(
         r.result.unwrap().tally,
@@ -340,6 +343,8 @@ async fn verified_lying_wardens_are_rejected() {
                 ..NodeHooks::default()
             },
         ],
+        // The refused partials are read after Finished (SPEC.md "Retention").
+        hold_purge: true,
         ..verified_cluster(5, Duration::from_secs(20))
     };
     let mut c = Cluster::start("vt-lying", cfg).await;
@@ -842,6 +847,9 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
+    // SPEC.md "Retention": the audit below reads the purged hub, the excluded package's
+    // complaint included.
+    c.wait_hub_purged(&e.id).await;
     let req = c.freeze_request(&e.id).await.unwrap();
     assert_eq!(req.set.excluded, vec![d]);
     c.assert_verified(&e, &[4]).await;
@@ -1036,7 +1044,12 @@ async fn verified_six_hundred_complaints_still_finish() {
     // Gate audit 2 H1: 600 voters send a bad ciphertext to warden 1. Warden 1 NACKs each at
     // custody, proves them from quarantine and uploads each proof on its own; the hub rejects
     // all 600 during voting, so the close carries none.
-    let c = Cluster::start("vt-many", verified_cluster(3, Duration::from_secs(60))).await;
+    // The rejected packages' complaints are counted after Finished (SPEC.md "Retention").
+    let cfg = ClusterConfig {
+        hold_purge: true,
+        ..verified_cluster(3, Duration::from_secs(60))
+    };
+    let c = Cluster::start("vt-many", cfg).await;
     let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
     spec.verified = true;
     let census: Vec<u32> = (0..610).collect();
@@ -1124,6 +1137,8 @@ async fn verified_slow_wardens_are_waited_for() {
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(90))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
+    // SPEC.md "Retention": the audit below reads the purged hub, with one excluded package.
+    c.wait_hub_purged(&e.id).await;
     let req = c.freeze_request(&e.id).await.unwrap();
     assert_eq!(req.readys.len(), 7, "every Ready is in the freeze");
     assert_eq!(req.set.excluded.len(), 1);

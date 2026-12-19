@@ -123,6 +123,13 @@ pub struct QueueStats {
     /// The last refusal a warden sent for an offer, as it sent it.
     pub last_refusal: Option<String>,
     pub blocked: Option<QueueBlock>,
+    /// Rows logged per 1000 s over the current busy period (SPEC.md "Ingest queue"); `None`
+    /// until a batch is logged after start-up.
+    pub rate_milli: Option<u64>,
+    /// The last custody round, from the offer to the commit (ms).
+    pub round_ms: u64,
+    /// Packages of the last batch formed.
+    pub last_k: u32,
     /// Turns of the worker's run loop, for tests of its idle wait.
     #[cfg(feature = "test-hooks")]
     pub steps: u64,
@@ -303,6 +310,11 @@ struct Worker {
     state: ElectionState,
     created_at: i64,
     closing_at: Option<i64>,
+    /// When this worker froze the exclusion set (ms); not kept across a restart.
+    tallying_at: Option<i64>,
+    /// Rows logged and milliseconds of the current busy period, and the last commit.
+    busy: (u64, u64),
+    last_commit_at: Option<Instant>,
     theta_reached_at: Option<i64>,
     inflight: Option<InFlight>,
     close_pending: bool,
@@ -430,6 +442,9 @@ impl Worker {
             state: e.state,
             created_at: e.created_at,
             closing_at: e.closing_at,
+            tallying_at: None,
+            busy: (0, 0),
+            last_commit_at: None,
             theta_reached_at: e.theta_reached_at,
             app,
             eid,
@@ -689,7 +704,7 @@ impl Worker {
         #[allow(unused_mut)] mut batch: AdmittedBatch,
         readmission: bool,
     ) -> Result<(OfferEnd, Vec<Digest>), Stop> {
-        let eid = self.eid;
+        let (eid, formed) = (self.eid, Instant::now());
         let digests = batch.digests.clone();
         let voter_nonces: Vec<_> = batch
             .voter_ids
@@ -780,6 +795,9 @@ impl Worker {
             if k == 0 {
                 return Ok((OfferEnd::Refused, isolated(&removed)));
             }
+            if !readmission {
+                self.handle.set_stats(|s| s.last_k = k);
+            }
             let d_b = batch_digest(&self.eid, &batch.digests);
             // The offer owns the envelopes and ciphertexts while they are split per member and
             // encoded off the executor (up to 48 MiB); they move back, and the encoding is kept
@@ -815,6 +833,7 @@ impl Worker {
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
             }
+            let encoded_at = Instant::now();
             self.offer_frames.clear();
             self.refused_offer.clear();
             if let Some(push) = &push {
@@ -837,6 +856,9 @@ impl Worker {
                 readmission,
                 parked: BTreeMap::new(),
                 offer: push,
+                offered_at: Instant::now(),
+                first_ack_at: None,
+                quorum_at: None,
                 // An alone re-admission offer waits at most nack_grace
                 // (SPEC.md "Admission-time complaints").
                 deadline: Instant::now()
@@ -860,7 +882,30 @@ impl Worker {
                     let Some(inf) = self.inflight.take() else {
                         return Ok((OfferEnd::Failed { refused: false }, isolated(&removed)));
                     };
+                    let k = inf.k;
+                    let since =
+                        |t: Instant| crate::metrics::ms(t.saturating_duration_since(formed));
+                    let mut phases = crate::metrics::BatchPhases {
+                        election_id: crate::explorer::dto::Hex32::of(&self.eid),
+                        batch_no: n,
+                        k,
+                        formed_ms: since(encoded_at),
+                        offered_ms: since(inf.offered_at),
+                        first_ack_ms: inf.first_ack_at.map(since),
+                        quorum_ms: inf.quorum_at.map(since),
+                        committed_ms: 0,
+                        acks: u32::try_from(inf.acks.len()).unwrap_or(0),
+                    };
+                    let members: Vec<WardenId> = (inf.acks.keys())
+                        .filter_map(|i| self.params.member(*i).copied())
+                        .collect();
                     let end = self.commit(inf).await?;
+                    if matches!(end, OfferEnd::Logged) {
+                        self.note_logged(k, formed);
+                        phases.committed_ms = since(Instant::now());
+                        self.app.metrics.batch(phases);
+                        members.iter().for_each(|m| self.app.metrics.ack(m));
+                    }
                     return Ok((end, isolated(&removed)));
                 }
                 BatchEnd::Removed(out) => {
@@ -1609,6 +1654,30 @@ impl Worker {
         }
     }
 
+    /// Close-time admission's rate (SPEC.md "Ingest queue"): rows logged over the time the queue
+    /// was busy, counted from the previous commit when this batch formed within a second of it,
+    /// else from its formation, which starts a new period.
+    fn note_logged(&mut self, k: u32, formed: Instant) {
+        let now = Instant::now();
+        let from = match self.last_commit_at {
+            Some(prev) if formed <= prev + std::time::Duration::from_secs(1) => prev,
+            _ => {
+                self.busy = (0, 0);
+                formed
+            }
+        };
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.busy.0 = self.busy.0.saturating_add(u64::from(k));
+        self.busy.1 = self.busy.1.saturating_add(ms(now - from));
+        self.last_commit_at = Some(now);
+        let rate = self.busy.0.saturating_mul(1_000_000) / self.busy.1.max(1);
+        let round = ms(now - formed);
+        self.handle.set_stats(|s| {
+            s.rate_milli = Some(rate);
+            s.round_ms = round;
+        });
+    }
+
     /// Remembers an offer for late answers, dropping those older than `nack_grace`.
     fn note_offer(&mut self, batch_no: u32, d_b: Digest, at: Instant) {
         let grace = self.app.config.timeouts.nack_grace;
@@ -1665,22 +1734,28 @@ impl Worker {
             if inf.acks.contains_key(&i) || inf.nacked.contains(&i) {
                 self.silent.remove(&i);
             } else if self.app.sessions.is_connected(m) && !self.nacks_ignored(i) {
-                *self.silent.entry(i).or_insert(0) += 1;
+                let n = self.silent.entry(i).or_insert(0);
+                *n += 1;
+                // Once per spell: from here on the member is not waited for.
+                if *n == self.app.config.silent_batches {
+                    tracing::warn!(election = %hex32(&self.eid), index = i, batches = *n, "connected warden missing from certificates in a row; no longer waited for");
+                }
             }
         }
     }
 
     /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
     /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum of a first offer waits `nack_grace` for members that still answer
-    /// (SPEC.md "Admission-time complaints").
+    /// quorum of a first offer waits for members that still answer: `nack_grace` in a verified
+    /// election (SPEC.md "Admission-time complaints"), `straggler_grace` in an unverified one.
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
         let grace = match self.inflight.as_ref() {
             Some(inf) if inf.readmission => std::time::Duration::ZERO,
-            _ => self.app.config.timeouts.nack_grace,
+            _ if self.params.verified() => self.app.config.timeouts.nack_grace,
+            _ => self.app.config.straggler_grace,
         };
         loop {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
@@ -2639,6 +2714,7 @@ impl Worker {
             Err(e) => return self.db_failed("freeze", &e),
         };
         self.state = ElectionState::Tallying;
+        self.tallying_at = Some(now);
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
             crash_point!(self, AfterFreezeReadys);
@@ -3286,12 +3362,16 @@ impl Worker {
                     }
                 }
             };
-            if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
+            if !self
+                .partial_grace_over(now, reached, partials.len())
+                .await?
+            {
                 return Ok(());
             }
         }
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {
+                let started = Instant::now();
                 let r = self
                     .app
                     .db
@@ -3299,7 +3379,9 @@ impl Worker {
                     .await;
                 match r {
                     Ok(()) => {
-                        tracing::info!(election = %self.eid_hex(), partials = partials.len(), "Finished");
+                        let ms = crate::metrics::ms(started.elapsed());
+                        tracing::info!(election = %self.eid_hex(), partials = partials.len(), terminal_ms = ms, "Finished");
+                        self.app.purge_wake.notify_one();
                         self.state = ElectionState::Finished;
                         self.push_committee(&HubToWarden::Finished {
                             election_id: self.eid,
@@ -3313,6 +3395,53 @@ impl Worker {
         }
     }
 
+    /// Unverified, theta partials in since `reached`: whether to finish now (SPEC.md "Election
+    /// states"): once every member answered or is away past `reconnect_grace`, else at
+    /// `reached + max(partial_grace, 2 x (reached - tallying))`, never past the tally deadline.
+    async fn partial_grace_over(
+        &self,
+        now: i64,
+        reached: i64,
+        partials: usize,
+    ) -> Result<bool, Stop> {
+        let eid = self.eid;
+        let answered = match self
+            .app
+            .db
+            .read(move |c| store::tally_answers(c, &eid))
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                self.db_failed("load tally answers", &e)?;
+                return Ok(false);
+            }
+        };
+        let t = self.app.config.timeouts;
+        let waited: Vec<u8> = (1..=self.params.nu)
+            .filter(|i| !answered.contains(i))
+            .filter(|i| {
+                (self.params.member(*i))
+                    .is_some_and(|m| self.app.sessions.connected_within(m, t.reconnect_grace))
+            })
+            .collect();
+        let closing_at = self.closing_at.unwrap_or(reached);
+        let since = self.tallying_at.unwrap_or(closing_at);
+        let grace = ms(t.partial_grace).max(reached.saturating_sub(since).saturating_mul(2));
+        let until = reached
+            .saturating_add(grace)
+            .min(self.tally_deadline(closing_at));
+        #[cfg(feature = "test-hooks")]
+        let waited_out = !waited.is_empty() || self.app.config.hold_partial_grace;
+        #[cfg(not(feature = "test-hooks"))]
+        let waited_out = !waited.is_empty();
+        if waited_out && now < until {
+            return Ok(false);
+        }
+        tracing::info!(election = %self.eid_hex(), grace_ms = grace, waited_for = ?waited, partials, "partial grace over");
+        Ok(true)
+    }
+
     /// A verified election whose certified counted set is empty: a zero tally, no partial
     /// needed.
     async fn finish_empty(&mut self) -> Step {
@@ -3322,6 +3451,7 @@ impl Worker {
             tally: vec![0; usize::from(self.params.num_fields)],
             consistency: Consistency::Consistent,
         };
+        let started = Instant::now();
         match self
             .app
             .db
@@ -3329,7 +3459,9 @@ impl Worker {
             .await
         {
             Ok(()) => {
-                tracing::info!(election = %self.eid_hex(), "Finished: empty counted set");
+                let ms = crate::metrics::ms(started.elapsed());
+                tracing::info!(election = %self.eid_hex(), terminal_ms = ms, "Finished: empty counted set");
+                self.app.purge_wake.notify_one();
                 self.state = ElectionState::Finished;
                 self.push_committee(&HubToWarden::Finished {
                     election_id: self.eid,
@@ -3342,6 +3474,7 @@ impl Worker {
 
     async fn fail(&mut self, reason: FailReason) -> Step {
         let eid = self.eid;
+        let started = Instant::now();
         match self
             .app
             .db
@@ -3349,7 +3482,9 @@ impl Worker {
             .await
         {
             Ok(state) => {
-                tracing::warn!(election = %self.eid_hex(), ?state, "election failed");
+                let ms = crate::metrics::ms(started.elapsed());
+                tracing::warn!(election = %self.eid_hex(), ?state, terminal_ms = ms, "election failed");
+                self.app.purge_wake.notify_one();
                 self.state = state;
                 if let ElectionState::Failed(reason) = state {
                     self.push_committee(&HubToWarden::ElectionFailed {

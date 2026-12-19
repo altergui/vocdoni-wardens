@@ -133,12 +133,13 @@ allowlist and live-election caps (`--max-live-elections-per-organizer`, default 
 `--max-live-elections`, default 1,000) are flags (`wardens-hub --help`,
 [Election states](SPEC.md#24-election-states), [Limits](SPEC.md#155-limits)). Elections are created
 through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk); the only CLI,
-[`wardens-cli`](#cli), verifies. A new release
-refuses an old database, so start it from a new data directory, and never replace a warden while
-an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)). The one
-exception is a hub database of schema 16 or 17, which this hub migrates to 18 on start. The
-previous release cannot open schema 18: to go back, stop the hub once its ingest queue is empty
-and run `wardens-hub --downgrade-schema 17 --data-dir ...`, which refuses a queue with rows. The
+[`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
+replaces it; never replace a warden or its database while an election it serves is live
+([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
+to 18 to schema 19 on start, and this warden a schema 14 one to 15. The previous hub release
+cannot open schema 19: to go back, stop the hub and run `wardens-hub --downgrade-schema 18
+--data-dir ...`; schema 18 goes back to 17 the same way once the ingest queue is empty. A warden
+goes back with `warden downgrade-schema --data-dir ...`, stopped; never replace its `warden.db`. The
 hub, every warden, the SDKs and the web apps speak protocol 11 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
@@ -158,6 +159,27 @@ without them the hub sends no CORS header at all:
 
 [Explorer API](SPEC.md#135-explorer-api) has the CORS rules. `wardens-hub-verified` takes the same
 flags.
+
+### Retention, disk space and metrics
+
+Once an election ends the hub keeps only what an audit needs, and wardens and the gate keep
+almost nothing of it ([Retention](SPEC.md#137-retention)): the hub purges refusals, the quarantine
+and other operational rows right after the result, wardens delete their copies after destroying
+the seed, and the gate drops bindings and mail counters. Nothing is kept for a grace period.
+Databases created by this release give the freed space back on their own. Run the one-off
+rewrite once on files created by an earlier release, each process stopped:
+
+```sh
+wardens-hub --data-dir $D/hub --vacuum      # every election finished or failed; also a verified hub's
+warden vacuum --data-dir $D/w1              # no election may still hold a seed; one warden at a time
+```
+
+Each needs free space of twice the file. `GET /explorer/v1/metrics` reports per batch the phase
+times and per warden the time each custody offer waited and took to write, and the hub logs a
+summary every minute. Timers worth knowing at scale: `--straggler-grace-ms` (1,000) bounds the
+wait for slower wardens after a custody quorum, `--partial-grace-secs` (60) the wait for the
+remaining partial sums, and `--close-guard-secs` (300) / `--close-guard-floor` (20 ballots/s)
+start refusing ballots near the end that could not be logged before the close drain ends.
 
 ## Running a verified deployment
 
@@ -236,7 +258,9 @@ RESEND_API_KEY=... MAIL_FROM='Votes <votes@example.org>' MAIL_ABUSE_CONTACT=abus
 ```
 
 Without the Resend variables it sends no mail; `--mail-outbox <dir>` writes each mail to a file
-instead, for tests. `--public-hub <url>` is the hub URL `/config` reports (default `--hub`), for a
+instead, for tests, and is refused without `--dev`. After an election's end the gate deletes its
+bindings and mail counters once the hub reports it finished or failed, and in any case 24 h after
+the end. `--public-hub <url>` is the hub URL `/config` reports (default `--hub`), for a
 gate that reaches the hub by a private name. Behind a proxy, `--client-ip-header <name>` keys the limits on that header's
 last value; the gate must then be reachable through that proxy only. Back up `csp.seed` in the
 data directory: an open election pins the gate's key in its params. The caps are flags

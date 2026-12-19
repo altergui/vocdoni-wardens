@@ -80,6 +80,13 @@ pub struct HubArgs {
     /// most 50).
     #[arg(long)]
     pub close_drain_secs: Option<u64>,
+    /// Seconds before `end` from which a batch is refused `Busy` if the queue could not drain
+    /// by `end` plus the close drain (default 300).
+    #[arg(long)]
+    pub close_guard_secs: Option<u64>,
+    /// Least logging rate, rows per second, the close guard assumes (default 20).
+    #[arg(long)]
+    pub close_guard_floor: Option<u32>,
     /// Ignored (the queue replaced it); removed in the next release.
     #[arg(long, hide = true)]
     pub max_queued_batches: Option<usize>,
@@ -127,7 +134,7 @@ pub struct HubArgs {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     pub tally_deadline_secs: Option<u64>,
-    /// Grace after the theta-th partial (default 10).
+    /// Unverified elections only (unused here): least grace after the theta-th partial (default 60).
     #[arg(long)]
     pub partial_grace_secs: Option<u64>,
     /// A NACKed package without a valid complaint is offered again after this (default 120).
@@ -214,6 +221,10 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     cfg.batch_fill = args.batch_fill;
     if let Some(s) = args.close_drain_secs {
         cfg.close_drain = Duration::from_secs(s);
+    }
+    secs(args.close_guard_secs, &mut cfg.close_guard);
+    if let Some(n) = args.close_guard_floor {
+        cfg.close_guard_floor = n;
     }
     cfg.organizers = args.organizers.clone();
     cfg.allow_any_organizer = args.allow_any_organizer;
