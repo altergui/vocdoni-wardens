@@ -352,9 +352,9 @@ fn a_closed_election_queues_nothing() {
     let raw = |c: &Connection| {
         c.execute(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-                 received_at, bytes, state, package, voter_pk, voter_sig)
-             VALUES (?1, 0, ?2, x'01', x'01', 0, 0, 1, 'queued', x'00', x'00', x'00')",
-            params![EID.as_slice(), [1u8; 32].as_slice()],
+                 received_at, bytes, state, body_id, head, pkg_len)
+             VALUES (?1, 0, ?2, x'01', x'01', 0, 0, 1, 'queued', ?3, x'00', 1)",
+            params![EID.as_slice(), [1u8; 32].as_slice(), raw_body(c)],
         )
     };
     assert!(raw(&conn).is_err());
@@ -570,13 +570,26 @@ fn cts_of(conn: &Connection, d: u8) -> i64 {
     .unwrap()
 }
 
+/// A one-byte package in a body, behind the store's back.
+fn raw_body(conn: &Connection) -> i64 {
+    let env = BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package: vec![0],
+        voter_pk: vec![],
+        voter_sig: vec![],
+        validity_proof: None,
+        csp_sig: None,
+    };
+    hub_store::insert_body(conn, &EID, &env).unwrap()
+}
+
 /// Inserts a queue row for digest `d` behind the store's back, as no enqueue would.
 fn raw_queue_row(conn: &Connection, seq: i64, d: u8) {
     conn.execute(
         "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-             received_at, bytes, state, package, voter_pk, voter_sig)
-         VALUES (?1, ?2, ?3, ?3, ?3, 0, 0, 1, 'queued', x'00', x'00', x'00')",
-        params![EID.as_slice(), seq, [d; 32].as_slice()],
+             received_at, bytes, state, body_id, head, pkg_len)
+         VALUES (?1, ?2, ?3, ?3, ?3, 0, 0, 1, 'queued', ?4, x'00', 1)",
+        params![EID.as_slice(), seq, [d; 32].as_slice(), raw_body(conn)],
     )
     .unwrap();
 }

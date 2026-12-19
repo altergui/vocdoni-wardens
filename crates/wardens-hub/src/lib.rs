@@ -125,6 +125,8 @@ pub struct AppInner {
     pub config: HubConfig,
     pub registry: Registry,
     pub db: Db,
+    /// The writer's WAL as its hook saw it, for the checkpoint task and the metrics route.
+    pub wal: Arc<store::WalWatch>,
     pub sessions: Sessions,
     /// From `HubConfig::validator`, `NoProofValidator` by default.
     pub validator: Arc<dyn BallotValidator>,
@@ -342,9 +344,13 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let budget = config.explorer_work_budget;
     #[cfg(feature = "test-hooks")]
     let explorer_delay = config.explorer_query_delay;
-    let (conn, readers, explorer) = tokio::task::spawn_blocking(move || {
+    let wal = Arc::new(store::WalWatch::default());
+    let watch = wal.clone();
+    let (conn, readers, explorer, checkpointer) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.busy_timeout(store::WRITER_BUSY_TIMEOUT)?;
+        store::install_wal_hook(&mut conn, watch)?;
+        let checkpointer = store::open_checkpointer(&path)?;
         store::sync_wardens(&mut conn, &rows)?;
         let readers = (0..store::READ_CONNECTIONS)
             .map(|_| store::open_reader(&path))
@@ -352,11 +358,11 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         let explorer = explorer::reader::Readers::open(&path, budget)?;
         #[cfg(feature = "test-hooks")]
         let explorer = explorer.with_delay(explorer_delay);
-        Ok::<_, store::HubStoreError>((conn, readers, explorer))
+        Ok::<_, store::HubStoreError>((conn, readers, explorer, checkpointer))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
-    let db = Db::with_readers(conn, readers, dead.flag.clone());
+    let db = Db::with_readers(conn, readers, dead.flag.clone()).with_wal(wal.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let validator = config
@@ -391,6 +397,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         config,
         registry,
         db,
+        wal,
         sessions: Sessions::default(),
         validator,
         dead,
@@ -416,6 +423,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     ingest::read_disk(&app).await;
     app.track(tokio::spawn(ingest::run(app.clone())));
     app.track(tokio::spawn(metrics_minutes(app.clone())));
+    app.track(tokio::spawn(checkpoints(app.clone(), checkpointer)));
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);
@@ -442,6 +450,46 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         scheduler: Some(scheduler),
         _lock: lock,
     })
+}
+
+/// The checkpoint task (SPEC.md "Ingest queue", Storage): every 100 ms, a PASSIVE checkpoint on
+/// its own connection once 64 MiB of WAL wait; once the WAL holds 256 MiB, a RESTART after it.
+async fn checkpoints(app: AppState, conn: rusqlite::Connection) {
+    let conn = Arc::new(Mutex::new(conn));
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut restart_at = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _ = app.dead.wait() => return,
+            _ = tick.tick() => {}
+        }
+        if !app.wal.due(store::WAL_POLICY) {
+            continue;
+        }
+        let (c, w) = (conn.clone(), app.wal.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let c = c.lock().unwrap_or_else(|p| p.into_inner());
+            store::passive_checkpoint(&c, &w, store::WAL_POLICY)
+        })
+        .await;
+        match r {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "WAL checkpoint failed"),
+            Err(e) => tracing::warn!(error = %e, "WAL checkpoint task failed"),
+        }
+        if store::restart_due(&app.wal, store::WAL_POLICY)
+            && tokio::time::Instant::now() >= restart_at
+        {
+            let w = app.wal.clone();
+            match app.db.write(move |c| store::restart_wal(c, &w)).await {
+                Ok(true) => {}
+                // A reader holds the WAL: try again later, not at every tick.
+                Ok(false) => restart_at = tokio::time::Instant::now() + store::RESTART_BACKOFF,
+                Err(e) => tracing::warn!(error = %e, "WAL restart failed"),
+            }
+        }
+    }
 }
 
 /// Logs the ingest metrics of each minute.

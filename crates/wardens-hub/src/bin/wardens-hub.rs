@@ -21,16 +21,28 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
-    #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum"])]
+    #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
     registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 18 from 19,
-    /// or 17 from 18 with an empty ingest queue only (SPEC.md "Signals, timeouts and versions").
+    /// Takes the database in `--data-dir` back to this schema version and exits: 19 from 20 once
+    /// no live election holds a ballot, 18 from 19, or 17 from 18 with an empty ingest queue
+    /// only (SPEC.md "Signals, timeouts and versions").
     #[arg(long, value_name = "VERSION")]
     downgrade_schema: Option<i64>,
     /// Offline, hub stopped: switches hub.db to incremental auto-vacuum, rewrites it and exits;
     /// refused while an election is not finished or failed (SPEC.md "Retention").
     #[arg(long, conflicts_with = "downgrade_schema")]
     vacuum: bool,
+    /// Offline: prints what this build would do to hub.db on start (schema migration, envelopes
+    /// moved into bodies, free space needed) without changing it, and exits; non-zero if it
+    /// would refuse the file (SPEC.md "Signals, timeouts and versions").
+    #[arg(long, conflicts_with_all = ["downgrade_schema", "vacuum"])]
+    check_upgrade: bool,
+    /// Offline: checks every ballot body of hub.db, or of one election (hex id), against its
+    /// row's package digest, lists any damage and exits non-zero if there is (SPEC.md "Ingest
+    /// queue").
+    #[arg(long, value_name = "ELECTION", num_args = 0..=1, default_missing_value = "",
+        conflicts_with_all = ["downgrade_schema", "vacuum", "check_upgrade"])]
+    check_bodies: Option<String>,
     /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
     /// (and without --allow-any-organizer) the hub creates no election.
     #[arg(long, conflicts_with = "allow_any_organizer")]
@@ -161,13 +173,45 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = args.downgrade_schema {
         let db = args.data_dir.join("hub.db");
         match v {
+            19 => wardens_hub::store::downgrade_to_19(&db, wardens_hub::store::MOVE_CHUNK_BYTES),
             18 => wardens_hub::store::downgrade_to_18(&db),
             17 => wardens_hub::store::downgrade_to_17(&db),
-            _ => return Err(anyhow!("only --downgrade-schema 18 or 17 is supported")),
+            _ => return Err(anyhow!("only --downgrade-schema 19, 18 or 17 is supported")),
         }
         .with_context(|| format!("downgrading {}", db.display()))?;
         tracing::info!(db = %db.display(), version = v, "hub database downgraded");
         return Ok(());
+    }
+    if args.check_upgrade {
+        let db = args.data_dir.join("hub.db");
+        let c = wardens_hub::store::check_upgrade(&db)
+            .with_context(|| format!("reading {}", db.display()))?;
+        println!("hub.db: {c}");
+        return if c.refused() {
+            Err(anyhow!("this build would refuse hub.db"))
+        } else {
+            Ok(())
+        };
+    }
+    if let Some(e) = &args.check_bodies {
+        let db = args.data_dir.join("hub.db");
+        let election = match e.as_str() {
+            "" => None,
+            hex => Some(
+                wardens_protocol::wire::parse_hex32(hex).map_err(|e| anyhow!("election: {e}"))?,
+            ),
+        };
+        let problems = wardens_hub::store::check_bodies(&db, election.as_ref())
+            .with_context(|| format!("checking {}", db.display()))?;
+        for p in &problems {
+            println!("{p}");
+        }
+        return if problems.is_empty() {
+            println!("hub.db: every ballot body holds its package");
+            Ok(())
+        } else {
+            Err(anyhow!("{} damaged ballot bodies", problems.len()))
+        };
     }
     if args.vacuum {
         let db = args.data_dir.join("hub.db");

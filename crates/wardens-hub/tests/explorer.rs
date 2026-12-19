@@ -109,7 +109,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 11);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 19);
+    assert_eq!(info["hubSchemaVersion"], 20);
     assert_eq!(info["verified"], false);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
@@ -873,10 +873,15 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at, bytes)
-         SELECT election_id, 2, 0, ?2, voter_id, ?3, cast_at - 100, bytes FROM log_packages
-         WHERE election_id = ?1 AND batch_no = 1 AND position = 0",
-        rusqlite::params![eid.as_slice(), [0x77u8; 32].as_slice(), [0x78u8; 32].as_slice()],
+        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
+             cast_at, bytes, body_id, head, pkg_len)
+         SELECT election_id, 2, 0, ?2, voter_id, ?3, cast_at - 100, bytes, body_id, head, pkg_len
+         FROM log_packages WHERE election_id = ?1 AND batch_no = 1 AND position = 0",
+        rusqlite::params![
+            eid.as_slice(),
+            [0x77u8; 32].as_slice(),
+            [0x78u8; 32].as_slice()
+        ],
     )
     .unwrap();
     assert_eq!(cast_at(&b1[0]), start + 1);
@@ -1347,5 +1352,37 @@ async fn metrics_report_batch_phases_and_member_pushes() {
     }
     let acks: u64 = members.iter().map(|t| t["acks"].as_u64().unwrap()).sum();
     assert_eq!(acks, at("acks"));
+    // SPEC.md "Ingest queue", Storage: the writer's holds and the one body stored.
+    let w = &m["writer"];
+    assert_eq!(w["commitHold"]["count"], 1, "{w}");
+    assert!(w["enqueueHold"]["count"].as_u64().unwrap() >= 1, "{w}");
+    assert_eq!(
+        (w["bodyRows"].as_u64(), w["bodyCorruptTotal"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert!(w["bodyBytes"].as_u64().unwrap() > 0, "{w}");
+    assert_eq!(w["walForcedCheckpoints"], 0, "{w}");
+    assert!(w["walCheckpoints"].is_u64(), "{w}");
+    assert_eq!(w["walRestarts"], 0, "{w}");
+    c.kill().await;
+}
+
+/// Gate G2: an idle hub runs no checkpoint job: below its bounds the task finds nothing due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_hub_runs_no_checkpoint_job() {
+    let c = Cluster::start("explorer_idle_wal", 3, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let ex = Explorer::new(c.addr()).await;
+    let m = ex.ok(MORE_ROUTES[3], "/metrics").await;
+    let w = &m["writer"];
+    assert_eq!(
+        (
+            &w["walCheckpoints"],
+            &w["walRestarts"],
+            &w["walForcedCheckpoints"]
+        ),
+        (&0.into(), &0.into(), &0.into()),
+        "{w}"
+    );
     c.kill().await;
 }

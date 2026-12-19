@@ -1,18 +1,19 @@
 //! The ingest queue (SPEC.md "Ingest queue"): envelopes that passed admission wait here, in
-//! arrival order per election, until the election worker offers them. A row holds the public
-//! form of its package; its ciphertexts are in `cts` like a logged or held package's.
+//! arrival order per election, until the election worker offers them. A row references the
+//! body holding its public form; its ciphertexts are in `cts` like a logged or held package's.
 use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use wardens_protocol::package::{BallotEnvelope, ENVELOPE_VERSION};
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::wire::{
     AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
-    HubStoreError, behind, d32, held_cast_at, in_quarantine, insert_cts, logged_cast_at,
-    nonce_in_quarantine, package_cts, rejected_count, stored_cast_at, voter_slots,
+    HubStoreError, behind, body_cts, d32, head_of, held_cast_at, in_quarantine, insert_body,
+    insert_cts, load_body, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
+    voter_slots,
 };
 
 /// What schema 18 adds to 17: the queue, its refusal records and four `elections` columns. A new
@@ -184,6 +185,8 @@ pub fn enqueue(
     now_ms: i64,
     limits: QueueLimits,
 ) -> Result<Vec<Enqueued>, HubStoreError> {
+    // Read before the transaction: what one body of this file can hold.
+    let max_body = super::max_body_bytes(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut total: u64 = tx
         .query_row(
@@ -196,7 +199,9 @@ pub fn enqueue(
     let mut cap = HashMap::new();
     let mut out = Vec::with_capacity(jobs.len());
     for job in jobs {
-        out.push(enqueue_job(&tx, job, now_ms, limits, &mut total, &mut cap)?);
+        out.push(enqueue_job(
+            &tx, job, now_ms, limits, max_body, &mut total, &mut cap,
+        )?);
     }
     tx.commit()?;
     Ok(out)
@@ -242,6 +247,7 @@ fn enqueue_job(
     job: &EnqueueJob,
     now_ms: i64,
     limits: QueueLimits,
+    max_body: usize,
     total: &mut u64,
     caps: &mut HashMap<ElectionId, CapCounts>,
 ) -> Result<Enqueued, HubStoreError> {
@@ -275,6 +281,13 @@ fn enqueue_job(
     let counts = caps.entry(*eid).or_default();
     let mut out = Vec::with_capacity(job.rows.len());
     for (i, row) in job.rows.iter().enumerate() {
+        // SPEC.md "Ingest queue", Storage: an envelope no body can hold stores nothing.
+        if envelope_bytes(&row.envelope) > max_body {
+            out.push(SubmitOutcome::Refused {
+                error: AdmissionError::Malformed,
+            });
+            continue;
+        }
         let known = existing(tx, eid, &row.digest, &row.voter_id, &row.nonce, row.cast_at)?;
         let o = match known {
             Some(o) => o,
@@ -490,11 +503,15 @@ fn insert(
     let env = &row.envelope;
     let bytes = i64::try_from(envelope_bytes(env)).unwrap_or(i64::MAX);
     let at = i64::try_from(*seq).map_err(|_| HubStoreError::Corrupt("next_seq"))?;
+    // Every check passed: the body is written now, once, with the row that owns it.
+    let body = insert_body(tx, e, env)?;
+    #[cfg(feature = "test-hooks")]
+    crate::hooks::store_fault(crate::hooks::StoreFault::EnqueueAfterBody)?;
     let n = tx
         .prepare_cached(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-                 received_at, bytes, state, package, voter_pk, voter_sig, csp_sig, proof)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13)
+                 received_at, bytes, state, body_id, head, pkg_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11)
              ON CONFLICT DO NOTHING",
         )?
         .execute(params![
@@ -506,13 +523,13 @@ fn insert(
             stored_cast_at(row.cast_at),
             now_ms,
             bytes,
-            env.package,
-            env.voter_pk,
-            env.voter_sig,
-            env.csp_sig,
-            env.validity_proof
+            body,
+            head_of(&env.package, row.cts.len()),
+            i64::try_from(env.package.len()).unwrap_or(i64::MAX)
         ])?;
     if n == 0 {
+        tx.prepare_cached("DELETE FROM ballot_bodies WHERE id = ?1")?
+            .execute([body])?;
         // Unreachable after `existing` in this transaction; read the winner back.
         let found: Option<i64> = tx
             .prepare_cached(
@@ -527,7 +544,7 @@ fn insert(
             },
         });
     }
-    insert_cts(tx, e, &row.digest, &row.cts)?;
+    insert_cts(tx, body, e, &row.digest, &row.cts)?;
     tx.prepare_cached("DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![e, d])?;
     let queued = SubmitOutcome::Queued { seq: *seq };
@@ -580,7 +597,7 @@ pub fn queue_window(
 }
 
 /// The rows of `seqs` still in the queue, in that order, with their ciphertexts, and apart the
-/// seqs of rows whose ciphertexts are damaged, which the worker refuses.
+/// seqs of rows whose body or ciphertexts are damaged, which the worker refuses.
 pub fn load_queued(
     conn: &Connection,
     eid: &ElectionId,
@@ -588,8 +605,8 @@ pub fn load_queued(
     nu: u8,
 ) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT pkg_digest, voter_id, nonce, package, voter_pk, voter_sig, csp_sig, proof
-         FROM ingest_queue WHERE election_id = ?1 AND seq = ?2",
+        "SELECT pkg_digest, voter_id, nonce, body_id FROM ingest_queue
+         WHERE election_id = ?1 AND seq = ?2",
     )?;
     let (mut out, mut damaged) = (Vec::with_capacity(seqs.len()), Vec::new());
     for seq in seqs {
@@ -600,22 +617,20 @@ pub fn load_queued(
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
-                    BallotEnvelope {
-                        version: ENVELOPE_VERSION,
-                        package: r.get(3)?,
-                        voter_pk: r.get(4)?,
-                        voter_sig: r.get(5)?,
-                        csp_sig: r.get(6)?,
-                        validity_proof: r.get(7)?,
-                    },
+                    r.get::<_, i64>(3)?,
                 ))
             })
             .optional()?;
-        let Some((d, v, n, envelope)) = row else {
+        let Some((d, v, n, body_id)) = row else {
+            continue;
+        };
+        // SPEC.md "Ingest queue": a damaged body is refused like damaged ciphertexts.
+        let Ok(envelope) = load_body(conn, body_id) else {
+            damaged.push(*seq);
             continue;
         };
         let digest = d32(d)?;
-        let cts = match package_cts(conn, eid, &digest, nu) {
+        let cts = match body_cts(conn, body_id, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");
                 damaged.push(*seq);
@@ -707,13 +722,8 @@ fn refuse_in(
     let Some(d) = d else {
         return Ok(None);
     };
-    // The ciphertexts of a digest the log or the quarantine holds are theirs, not the row's.
-    tx.prepare_cached(
-        "DELETE FROM cts WHERE election_id = ?1 AND pkg_digest = ?2
-         AND NOT EXISTS (SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2)
-         AND NOT EXISTS (SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2)",
-    )?
-    .execute(params![e, d])?;
+    // Its ciphertexts went with its body (`ON DELETE CASCADE`); a logged or held package of
+    // the same digest has its own body and keeps them.
     tx.prepare_cached(
         "INSERT OR REPLACE INTO ingest_refused (election_id, pkg_digest, code, at)
          VALUES (?1, ?2, ?3, ?4)",
