@@ -139,21 +139,23 @@ export interface Report {
   hubUrl: string | null;
   electionId: string;
   paramsDigest: string | null;
-  verifiedElection: boolean | null;
   manifestHead: string | null;
   state: "finished" | "failed_inconsistent" | null;
   tally: string[] | null;
   consistency: "consistent" | "noCrossCheck" | null;
   excludedCount: number | null;
   partials: number | null;
+  countedCount: number | null;
   checkKind: CheckKind;
   ballotProofsChecked: boolean;
+  /** What the verdict does not cover, e.g. "ballot proofs not checked". */
+  warnings: string[];
   receipt: ReceiptReport | null;
   trustSource: TrustSource | null;
   trustListSha256: string | null;
   bytesReceived: number;
   error: string | null;
-  errorCode: "receipt_params_mismatch" | null;
+  errorCode: "receipt_params_mismatch" | "no_ballot_policy" | null;
 }
 export interface Progress {
   phase: "batches" | "revisit";

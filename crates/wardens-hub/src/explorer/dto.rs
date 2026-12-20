@@ -206,15 +206,13 @@ impl StateCounts {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     /// The hub-warden session protocol version.
-    #[schema(example = 11)]
+    #[schema(example = 12)]
     pub protocol_version: u16,
     /// The ballot envelope format version.
     #[schema(example = 2)]
     pub envelope_version: u8,
     #[schema(example = 18)]
     pub hub_schema_version: u32,
-    /// This hub has a ballot validator, so it serves verified elections only.
-    pub verified: bool,
     /// Registered wardens.
     pub wardens: u32,
     /// Registered wardens with an open session now.
@@ -240,8 +238,6 @@ pub struct ElectionSummary {
     pub num_fields: u8,
     pub max_value: Decimal,
     pub eligibility: EligibilityKind,
-    /// The params' verified flag (ballot and complaint proofs).
-    pub verified: bool,
     pub organizer_pk: HexBytes,
     /// Committed batches.
     pub batch_count: u64,
@@ -278,7 +274,6 @@ impl ElectionSummary {
                 Eligibility::Census { .. } => EligibilityKind::Census,
                 Eligibility::Csp { .. } => EligibilityKind::Csp,
             },
-            verified: p.verified(),
             organizer_pk: HexBytes::of(&p.organizer_pk),
             batch_count,
             ballot_count,
@@ -444,7 +439,7 @@ pub struct ElectionDetail {
     /// Set once the election is closed.
     #[schema(required = true)]
     pub manifest_head: Option<Hex32>,
-    /// Packages held in quarantine now (verified elections).
+    /// Packages held in quarantine now.
     pub quarantined_count: u64,
     /// Packages in the ingest queue now, offered ones included.
     pub queued_count: u64,
@@ -641,7 +636,7 @@ pub struct RefusedBallot {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BallotStatus {
     Logged(LoggedBallot),
-    /// Held in quarantine (verified elections); nothing more is served.
+    /// Held in quarantine; nothing more is served.
     Quarantined,
     Rejected(RejectedBallot),
     Queued(QueuedBallot),
@@ -677,7 +672,7 @@ pub struct AbstainEntry {
     pub index: u8,
 }
 
-/// The freeze of a verified election.
+/// The election's freeze: the exclusion set and counted set a quorum of wardens certified.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FreezeView {
@@ -799,7 +794,7 @@ mod tests {
     }
 }
 
-/// The group an election's stored v2 description claims (SPEC.md "Election groups").
+/// The group an election's stored shard (v4) description claims (SPEC.md "Election groups").
 /// `manifestDigest` is set once this hub checked and stored a manifest (or an amendment) that
 /// lists the election; readers still compare it with the digest they pinned.
 #[derive(Debug, Serialize, ToSchema)]

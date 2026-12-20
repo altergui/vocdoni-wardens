@@ -107,12 +107,13 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
     let params = c
         .organizer()
         .create_election(
-            c.spec(&[1, 2, 3], 2, 2, 1, 1, 600),
+            c.spec(&[1, 2, 3], 2, 2, 1, 600),
             vec![CensusEntry::unit(voter_vid(0))],
             &c.trusted(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .wardens;
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[3]).await;
     let sk3 = c.warden_key(3);

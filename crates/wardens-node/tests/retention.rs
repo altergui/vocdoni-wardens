@@ -1,5 +1,6 @@
 //! Retention at the warden (SPEC.md "Secrets and backups", "Retention"): a schema 14 file
-//! migrates in place with its live seeds usable; `vacuum` switches an existing file to
+//! migrates in place once every election in it is finished and verified, and is refused
+//! untouched otherwise; `vacuum` switches an existing file to
 //! incremental auto-vacuum, refused while an election holds a seed; every seed-destruction path
 //! ends in a purge that leaves only the minimal record, in bounded, resumable transactions; an
 //! unreachable hub is logged at `warn` once per outage.
@@ -18,8 +19,16 @@ fn pragma(c: &rusqlite::Connection, name: &str) -> i64 {
         .unwrap()
 }
 
+/// Turns the harness's database back into a schema 16 file: no ballot policies.
+fn downgrade_to_16(h: &Harness) {
+    h.db()
+        .execute_batch("DROP TABLE election_policies; PRAGMA user_version = 16;")
+        .unwrap();
+}
+
 /// Turns the harness's database back into a schema 14 file: no `purged` column.
 fn downgrade_to_14(h: &Harness) {
+    downgrade_to_16(h);
     h.db()
         .execute_batch(
             "INSERT INTO package_blobs (election_id, batch_no, position, bytes)
@@ -33,27 +42,129 @@ fn downgrade_to_14(h: &Harness) {
         .unwrap();
 }
 
+/// AC5 (SPEC.md "Signals, timeouts and versions"): a schema 14 file holding a running election,
+/// or a finished one without `FLAG_VERIFIED`, is refused naming it, by `open` and by
+/// `check-upgrade`, and stays byte for byte as it was; once every election is finished and
+/// verified it migrates to 17 with an empty policy table.
 #[tokio::test]
-async fn a_schema_14_file_migrates_in_place_and_its_live_seed_keeps_working() {
+async fn a_schema_14_file_migrates_only_when_every_election_is_finished_and_verified() {
     let mut h = Harness::new("migrate_14", election(&[0, 1, 2], 2, 2, 1, 3, 81));
     h.ready().await;
     let b = h.ballot(0, &[1]);
     h.commit(vec![b]).await;
     h.node.idle().await;
     downgrade_to_14(&h);
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    let path = h.dir.join(wardens_node::DB_FILE);
+    let refused = |what: &str| {
+        let before = std::fs::read(&path).unwrap();
+        let named =
+            |m: &str| m.contains(&wardens_protocol::wire::hex32(&h.e.eid())) && m.contains(what);
+        match store::open(&path) {
+            Err(StoreError::Schema(m)) => assert!(named(&m), "{m}"),
+            other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+        }
+        match wardens_node::check_upgrade(&h.dir) {
+            Err(wardens_node::NodeError::Store(StoreError::Schema(m))) => assert!(named(&m), "{m}"),
+            other => panic!("check-upgrade: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+    };
+    refused("not finished (1 such)");
+    // Finished, but stored without the flag (an election of an older build).
+    let mut stock = h.e.params.clone();
+    stock.flags = 0;
+    h.db()
+        .execute(
+            "UPDATE elections SET hub_state = 'finished', params = ?1",
+            [stock.canonical()],
+        )
+        .unwrap();
+    refused("not verified (1 such)");
+    h.db()
+        .execute("UPDATE elections SET params = ?1", [h.e.params.canonical()])
+        .unwrap();
+    assert!(
+        wardens_node::check_upgrade(&h.dir)
+            .unwrap()
+            .contains("election_policies")
+    );
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM elections WHERE purged = 0"),
         1
     );
-    // The seed still opens: the next offer is acked and committed.
-    let b = h.ballot(1, &[1]);
-    h.commit(vec![b]).await;
-    assert_eq!(
-        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
-        2
+    assert_eq!(h.count("SELECT COUNT(*) FROM election_policies"), 0);
+}
+
+/// Ruling R33: the cached outgoing messages of a schema 16 file hold protocol 11 variant
+/// indices; every election in it is terminal, so the migration to 17 drops them all and keeps
+/// the tables append-only.
+#[tokio::test]
+async fn the_migration_to_17_drops_the_cached_warden_messages() {
+    let mut h = Harness::new("migrate_messages", election(&[0, 1, 2], 2, 2, 1, 3, 83));
+    h.ready().await;
+    h.node.idle().await;
+    downgrade_to_16(&h);
+    let eid = h.e.eid();
+    let db = h.db();
+    db.execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    for sql in [
+        "INSERT INTO exclusion_report (election_id, message) VALUES (?1, x'09')",
+        "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'partial', x'04')",
+        "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (?1, x'00', x'0a')",
+    ] {
+        db.execute(sql, [eid.as_slice()]).unwrap();
+    }
+    drop(db);
+    h.node = open_node(&h.dir, &h.hub, &h.e);
+    assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
+    for table in ["exclusion_report", "tally_output", "freeze_ack"] {
+        let n = h.count(&format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(n, 0, "{table}");
+    }
+    let db = h.db();
+    db.execute(
+        "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'abstain', x'05')",
+        [eid.as_slice()],
+    )
+    .unwrap();
+    assert!(
+        db.execute("DELETE FROM tally_output", []).is_err(),
+        "append-only"
     );
+}
+
+/// A hard-killed warden leaves its last writes in the WAL; a refused open checks read-only, so
+/// closing it does not checkpoint them into the file.
+#[tokio::test]
+async fn a_refused_file_keeps_its_wal() {
+    let mut h = Harness::new("refuse_wal", election(&[0, 1, 2], 2, 2, 1, 3, 82));
+    h.ready().await;
+    h.node.idle().await;
+    downgrade_to_16(&h);
+    let src = h.dir.join(wardens_node::DB_FILE);
+    // Copied while a writer holds pages the WAL has not given back: what a hard kill leaves.
+    let writer = rusqlite::Connection::open(&src).unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute_batch("CREATE TABLE late (x INTEGER); INSERT INTO late VALUES (1);")
+        .unwrap();
+    let dir = tmpdir("refuse_wal_copy");
+    let name = |ext: &str| format!("{}{ext}", wardens_node::DB_FILE);
+    for ext in ["", "-wal", "-shm"] {
+        std::fs::copy(h.dir.join(name(ext)), dir.join(name(ext))).unwrap();
+    }
+    drop(writer);
+    let files = || ["", "-wal"].map(|ext| std::fs::read(dir.join(name(ext))).ok());
+    let before = files();
+    assert!(before[1].as_ref().is_some_and(|w| !w.is_empty()));
+    match store::open(&dir.join(name(""))) {
+        Err(StoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(files() == before, "the refused open checkpointed the WAL");
 }
 
 #[test]
@@ -132,7 +243,7 @@ async fn vacuum_is_refused_while_an_election_holds_a_seed() {
 }
 
 /// Tables of per-election data the purge empties.
-const PURGED: [&str; 11] = [
+const PURGED: [&str; 12] = [
     "batches",
     "packages",
     "package_blobs",
@@ -144,6 +255,7 @@ const PURGED: [&str; 11] = [
     "quarantine_cts",
     "complaints",
     "validated",
+    "election_policies",
 ];
 
 /// A ready election with one committed batch, one quarantined package and one complaint.
@@ -244,7 +356,7 @@ async fn every_destruction_path_ends_in_a_purge_to_the_minimal_record() {
     h.db()
         .execute("UPDATE elections SET hub_state = 'finished'", [])
         .unwrap();
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.node.destroy_terminal_on_startup().unwrap();
     assert_minimal(&h, "start-up");
     // Reconcile: the hub reports Finished after `end`.
@@ -268,7 +380,7 @@ async fn an_interrupted_purge_keeps_the_seed_destroyed_and_the_next_start_finish
     drop(c);
     assert_eq!(h.count("SELECT purged FROM elections"), 0);
     assert!(read_node_seed(&h.dir, &eid).is_none());
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     h.node.destroy_terminal_on_startup().unwrap();
     assert_minimal(&h, "resumed");
 }
@@ -278,8 +390,11 @@ fn synthetic(conn: &rusqlite::Connection, eid: ElectionId, packages: u32) {
     conn.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key,
              end_time, hub_state, secrets_destroyed, created_at)
-         VALUES (?1, x'00', x'00', 1, x'00', 0, 'finished', 1, 0)",
-        params![eid.as_slice()],
+         VALUES (?1, ?2, x'00', 1, x'00', 0, 'finished', 1, 0)",
+        params![
+            eid.as_slice(),
+            election(&[0, 1, 2], 2, 2, 1, 1, 7).params.canonical()
+        ],
     )
     .unwrap();
     for b in 0..packages.div_ceil(1000) {
@@ -460,7 +575,7 @@ mod paced_vacuum {
             })),
             ..Default::default()
         };
-        h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+        h.node = open_node(&h.dir, &h.hub, &h.e).with_hooks(hooks);
         (h, sizes)
     }
 
@@ -547,11 +662,12 @@ async fn a_destroyed_election_binds_no_manifest_and_signs_no_report() {
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
 }
 
-/// `warden downgrade-schema` (SPEC.md "Signals, timeouts and versions"): a version 15 file with a
-/// live and a purged election goes back to exactly the schema 14 columns; the next open migrates
-/// again, the live seed still works and the purged election is purged again in one transaction.
+/// `warden downgrade-schema` (SPEC.md "Signals, timeouts and versions"): schema 17 does not go
+/// back; a version 16 file with a finished and a purged election goes back to exactly the schema
+/// 14 columns, and the next open migrates again and purges the purged election again in one
+/// transaction.
 #[tokio::test]
-async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
+async fn a_schema_16_file_goes_back_to_14_and_migrates_again() {
     let mut h = Harness::new("downgrade_15", election(&[0, 1, 2], 2, 2, 1, 3, 99));
     h.ready().await;
     let b = h.ballot(0, &[1]);
@@ -560,6 +676,19 @@ async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
     let gone = [0x53; 32];
     synthetic(&h.db(), gone, 10);
     assert_eq!(h.node.purge_destroyed().unwrap(), vec![gone]);
+    for to in [None, Some(16), Some(14)] {
+        match wardens_node::downgrade_schema(&h.dir, to) {
+            Err(wardens_node::NodeError::Store(StoreError::Schema(m))) => {
+                assert!(m.contains("schema 17 does not go back"), "{m}")
+            }
+            other => panic!("{to:?}: {other:?}"),
+        }
+    }
+    assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
+    h.db()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    downgrade_to_16(&h);
     assert_eq!(
         wardens_node::downgrade_schema(&h.dir, Some(14)).unwrap(),
         14
@@ -580,16 +709,13 @@ async fn a_schema_15_file_goes_back_to_14_and_migrates_again() {
         wardens_node::downgrade_schema(&h.dir, None),
         Err(wardens_node::NodeError::Store(StoreError::Schema(_)))
     ));
-    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    h.node = open_node(&h.dir, &h.hub, &h.e);
     assert_eq!(pragma(&h.db(), "user_version"), NODE_SCHEMA_VERSION);
     let mut c = store::open(&h.dir.join(wardens_node::DB_FILE)).unwrap();
     assert!(
         store::purge_step(&mut c, &gone).unwrap(),
         "nothing left to purge"
     );
-    drop(c);
-    let b = h.ballot(1, &[1]);
-    h.commit(vec![b]).await;
 }
 
 /// SPEC.md "Retention": the purge waits for the seed file to be gone, not only for the recorded

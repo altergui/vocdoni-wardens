@@ -63,7 +63,7 @@ pub enum ParamsError {
     UntrustedWarden,
     #[error("census is not sorted strictly ascending")]
     CensusOrder,
-    #[error("census weight is 0, over MAX_CENSUS_WEIGHT, or not 1 in an unverified election")]
+    #[error("census weight is 0 or over MAX_CENSUS_WEIGHT")]
     CensusWeight,
     #[error("census does not match the params' census root and size, or a CSP election has one")]
     CensusMismatch,
@@ -73,6 +73,8 @@ pub enum ParamsError {
     Signature(CryptoError),
     #[error("close issued before start, or more than CLOCK_SKEW ahead of this clock")]
     CloseTime,
+    #[error("FLAG_VERIFIED unset: every election is verified")]
+    NotVerified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -183,7 +185,7 @@ pub enum TallyError {
     Signature(CryptoError),
     #[error("crypto: {0}")]
     Crypto(CryptoError),
-    #[error("exclusion set does not follow from the reports")]
+    #[error("exclusion set does not follow from the Ready messages")]
     ExclusionMismatch,
     #[error("counted set digest does not recompute from the log and the exclusion set")]
     CountedSetMismatch,

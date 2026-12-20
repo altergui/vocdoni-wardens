@@ -61,7 +61,7 @@ async fn ac_e18_sdk_refuses_bad_key_sets() {
         ),
     )
     .await;
-    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0]).await;
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 600), &[0]).await;
     let info = c.client().election(&e.id).await.unwrap();
     let trusted = c.trusted();
 

@@ -3025,6 +3025,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
  "wardens-sdk",
@@ -3076,6 +3077,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-daemons"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "hex",
+ "rand 0.10.4",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-complaint",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
 name = "wardens-e2e"
 version = "0.1.0"
 dependencies = [
@@ -3092,6 +3115,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-hub",
  "wardens-node",
@@ -3140,6 +3164,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
  "wardens-sdk",
@@ -3150,9 +3175,7 @@ dependencies = [
 name = "wardens-hub"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
- "clap",
  "futures-util",
  "postcard",
  "rand 0.10.4",
@@ -3167,8 +3190,8 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
- "tracing-subscriber",
  "utoipa",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
 ]
@@ -3177,8 +3200,6 @@ dependencies = [
 name = "wardens-node"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "clap",
  "futures-util",
  "rand 0.10.4",
  "reqwest",
@@ -3188,7 +3209,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "tracing-subscriber",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
  "zeroize",
@@ -3227,6 +3248,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "wardens-ballot",
  "wardens-crypto",
  "wardens-protocol",
  "wasm-bindgen",
@@ -3269,29 +3291,11 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wardens-crypto",
- "wardens-hub",
- "wardens-node",
- "wardens-protocol",
- "wardens-sdk",
-]
-
-[[package]]
-name = "wardens-verified"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "hex",
- "rand 0.10.4",
- "tokio",
- "tracing",
- "tracing-subscriber",
  "wardens-ballot",
  "wardens-circuit",
  "wardens-complaint",
  "wardens-crypto",
+ "wardens-daemons",
  "wardens-hub",
  "wardens-node",
  "wardens-protocol",
