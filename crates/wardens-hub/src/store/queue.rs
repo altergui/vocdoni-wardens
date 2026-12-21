@@ -6,15 +6,16 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::wire::{
-    AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes,
+    AdmissionError, PackageStatus, SubmitOutcome, encode, envelope_bytes, public_envelope_bytes,
 };
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use super::{
-    HubStoreError, behind, body_cts, d32, head_of, held_cast_at, in_quarantine, insert_body,
-    insert_cts, load_body, logged_cast_at, nonce_in_quarantine, rejected_count, stored_cast_at,
-    voter_slots,
+    HubStoreError, behind, body_at, body_cts, d32, head_of, held_cast_at, in_quarantine,
+    insert_body_row, insert_cts, load_envelope, logged_cast_at, nonce_in_quarantine,
+    rejected_count, stored_cast_at, voter_slots,
 };
+use crate::bodies::{BodyStore, FileBodies, Staged, StagedJob};
 
 /// What schema 18 adds to 17: the queue, its refusal records and four `elections` columns. A new
 /// file and a migrated one both run it; `downgrade_to_17` undoes it.
@@ -177,15 +178,86 @@ pub enum Enqueued {
     Full,
 }
 
-/// Queues `jobs` in one IMMEDIATE transaction, each against the store as the jobs before it
-/// left it: this transaction, not any earlier read, decides every outcome.
+/// Writes the body of every row of `job` to its election's `tmp/`, in row order: what the
+/// request does before it hands the job to the writer.
+pub fn stage_job(files: &FileBodies, job: &EnqueueJob) -> Result<StagedJob, HubStoreError> {
+    let mut out = StagedJob::default();
+    for row in &job.rows {
+        out.0.push(files.stage_envelope(&job.eid, &row.envelope)?);
+    }
+    Ok(out)
+}
+
+/// What one enqueue transaction linked, undone if it rolls back, and the temporary files it
+/// staged itself.
+struct Links<'a> {
+    files: &'a FileBodies,
+    linked: Vec<(ElectionId, Digest)>,
+    dirs: std::collections::BTreeSet<std::path::PathBuf>,
+    own: StagedJob,
+}
+
+/// [`enqueue_staged`] into the body files beside `conn`'s file, with no body staged before:
+/// each row that is inserted stages its own.
 pub fn enqueue(
     conn: &mut Connection,
     jobs: &[EnqueueJob],
     now_ms: i64,
     limits: QueueLimits,
 ) -> Result<Vec<Enqueued>, HubStoreError> {
-    // Read before the transaction: what one body of this file can hold.
+    let files = FileBodies::of(conn);
+    enqueue_staged(conn, &files, jobs, &[], now_ms, limits)
+}
+
+/// Queues `jobs` in one IMMEDIATE transaction that decides every outcome; each inserted row's
+/// file (`staged[j]`, else staged here) is linked and fsynced before the commit, and a rollback
+/// unlinks each address it linked unless a row holds it.
+pub fn enqueue_staged(
+    conn: &mut Connection,
+    files: &FileBodies,
+    jobs: &[EnqueueJob],
+    staged: &[StagedJob],
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Result<Vec<Enqueued>, HubStoreError> {
+    let fits = |(j, s): (&EnqueueJob, &StagedJob)| s.0.is_empty() || s.0.len() == j.rows.len();
+    if !staged.is_empty() && (staged.len() != jobs.len() || !jobs.iter().zip(staged).all(fits)) {
+        return Err(HubStoreError::Corrupt(
+            "staged bodies do not match the jobs",
+        ));
+    }
+    let mut links = Links {
+        files,
+        linked: Vec::new(),
+        dirs: Default::default(),
+        own: StagedJob::default(),
+    };
+    let r = enqueue_tx(conn, jobs, staged, now_ms, limits, &mut links);
+    if files.stopped() {
+        drop(std::mem::take(&mut links.own.0));
+    }
+    if r.is_err() && !files.stopped() {
+        for (eid, hash) in &links.linked {
+            if body_at(conn, eid, hash)?.is_none() {
+                files
+                    .unlink(eid, hash, false)
+                    .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+                files.remove_unlogged(eid, hash);
+            }
+        }
+    }
+    r
+}
+
+fn enqueue_tx(
+    conn: &mut Connection,
+    jobs: &[EnqueueJob],
+    staged: &[StagedJob],
+    now_ms: i64,
+    limits: QueueLimits,
+    links: &mut Links<'_>,
+) -> Result<Vec<Enqueued>, HubStoreError> {
+    // Read before the transaction: what one body can hold.
     let max_body = super::max_body_bytes(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut total: u64 = tx
@@ -198,36 +270,78 @@ pub fn enqueue(
         .unwrap_or(u64::MAX);
     let mut cap = HashMap::new();
     let mut out = Vec::with_capacity(jobs.len());
-    for job in jobs {
+    for (k, job) in jobs.iter().enumerate() {
+        let s = staged.get(k).map_or(&[][..], |s| &s.0[..]);
         out.push(enqueue_job(
-            &tx, job, now_ms, limits, max_body, &mut total, &mut cap,
+            &tx, job, s, now_ms, limits, max_body, &mut total, &mut cap, links,
         )?);
     }
+    crate::bodies::sync_dirs(&links.dirs).map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+    #[cfg(feature = "test-hooks")]
+    if links
+        .files
+        .crash_point(crate::hooks::HubCrashPoint::AfterBodyRename)
+    {
+        return Err(HubStoreError::Corrupt("simulated crash"));
+    }
     tx.commit()?;
+    #[cfg(feature = "test-hooks")]
+    if links
+        .files
+        .crash_point(crate::hooks::HubCrashPoint::AfterBodyCommit)
+    {
+        return Err(HubStoreError::Corrupt("simulated crash"));
+    }
     Ok(out)
 }
 
-/// [`enqueue`] of `jobs` as one group commit; if it fails, each job in its own transaction, so
-/// a job that fails cannot fail the others. One result per job.
+/// [`enqueue_group`] into the body files beside `conn`'s file, with no body staged before.
 pub fn enqueue_each(
     conn: &mut Connection,
     jobs: &[EnqueueJob],
     now_ms: i64,
     limits: QueueLimits,
 ) -> Vec<Result<Enqueued, HubStoreError>> {
-    match enqueue(conn, jobs, now_ms, limits) {
+    let files = FileBodies::of(conn);
+    enqueue_group(conn, &files, jobs, Vec::new(), now_ms, limits)
+}
+
+/// [`enqueue_staged`] of `jobs` as one group commit; if it fails, each job in its own
+/// transaction, so a job that fails cannot fail the others. One result per job. Then every
+/// temporary file is unlinked by its own name (none after a simulated crash).
+pub fn enqueue_group(
+    conn: &mut Connection,
+    files: &FileBodies,
+    jobs: &[EnqueueJob],
+    staged: Vec<StagedJob>,
+    now_ms: i64,
+    limits: QueueLimits,
+) -> Vec<Result<Enqueued, HubStoreError>> {
+    let out = match enqueue_staged(conn, files, jobs, &staged, now_ms, limits) {
         Ok(out) => out.into_iter().map(Ok).collect(),
-        Err(e) if jobs.len() < 2 => vec![Err(e)],
+        Err(e) if jobs.len() < 2 || files.stopped() => {
+            let mut out = vec![Err(e)];
+            out.extend((1..jobs.len()).map(|_| Err(HubStoreError::Corrupt("writer stopped"))));
+            out
+        }
         Err(e) => {
             tracing::warn!(error = %e, jobs = jobs.len(), "group enqueue failed: one job at a time");
-            (jobs.iter())
-                .map(|j| {
-                    let mut one = enqueue(conn, std::slice::from_ref(j), now_ms, limits)?;
+            (jobs.iter().enumerate())
+                .map(|(k, j)| {
+                    let one = std::slice::from_ref(j);
+                    let s = staged.get(k).map(std::slice::from_ref).unwrap_or_default();
+                    let mut one = enqueue_staged(conn, files, one, s, now_ms, limits)?;
                     one.pop().ok_or(HubStoreError::Corrupt("enqueue answer"))
                 })
                 .collect()
         }
+    };
+    if files.stopped() {
+        for mut s in staged {
+            drop(std::mem::take(&mut s.0));
+        }
     }
+    out
 }
 
 fn u(v: i64) -> u64 {
@@ -242,14 +356,17 @@ struct CapCounts {
     new_queued: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_job(
     tx: &rusqlite::Transaction<'_>,
     job: &EnqueueJob,
+    staged: &[Staged],
     now_ms: i64,
     limits: QueueLimits,
     max_body: usize,
     total: &mut u64,
     caps: &mut HashMap<ElectionId, CapCounts>,
+    links: &mut Links<'_>,
 ) -> Result<Enqueued, HubStoreError> {
     let eid = &job.eid;
     let open: Option<(i64, i64, i64)> = tx
@@ -293,7 +410,7 @@ fn enqueue_job(
             Some(o) => o,
             None => match refusal(tx, job, row, counts, n - i as u64, limits)? {
                 Some(error) => SubmitOutcome::Refused { error },
-                None => insert(tx, eid, row, now_ms, &mut seq)?,
+                None => insert(tx, eid, row, staged.get(i), now_ms, &mut seq, links)?,
             },
         };
         if matches!(o, SubmitOutcome::Queued { .. }) {
@@ -496,22 +613,41 @@ fn insert(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     row: &QueueIn,
+    staged: Option<&Staged>,
     now_ms: i64,
     seq: &mut u64,
+    links: &mut Links<'_>,
 ) -> Result<SubmitOutcome, HubStoreError> {
+    let staged = match staged {
+        Some(s) => s,
+        None => {
+            links
+                .own
+                .0
+                .push(links.files.stage_envelope(eid, &row.envelope)?);
+            links
+                .own
+                .0
+                .last()
+                .ok_or(HubStoreError::Corrupt("staged body"))?
+        }
+    };
     let (e, d) = (eid.as_slice(), row.digest.as_slice());
     let env = &row.envelope;
     let bytes = i64::try_from(envelope_bytes(env)).unwrap_or(i64::MAX);
+    let env_bytes = i64::try_from(public_envelope_bytes(env)).unwrap_or(i64::MAX);
     let at = i64::try_from(*seq).map_err(|_| HubStoreError::Corrupt("next_seq"))?;
-    // Every check passed: the body is written now, once, with the row that owns it.
-    let body = insert_body(tx, e, env)?;
+    // Every check passed: the body row is written now, once, with the row that owns it.
+    let Some(body) = insert_body_row(tx, staged)? else {
+        return stored_at(tx, eid, &staged.hash);
+    };
     #[cfg(feature = "test-hooks")]
     crate::hooks::store_fault(crate::hooks::StoreFault::EnqueueAfterBody)?;
     let n = tx
         .prepare_cached(
             "INSERT INTO ingest_queue (election_id, seq, pkg_digest, voter_id, nonce, cast_at,
-                 received_at, bytes, state, body_id, head, pkg_len)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11)
+                 received_at, bytes, state, body_id, head, pkg_len, env_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12)
              ON CONFLICT DO NOTHING",
         )?
         .execute(params![
@@ -525,7 +661,8 @@ fn insert(
             bytes,
             body,
             head_of(&env.package, row.cts.len()),
-            i64::try_from(env.package.len()).unwrap_or(i64::MAX)
+            i64::try_from(env.package.len()).unwrap_or(i64::MAX),
+            env_bytes
         ])?;
     if n == 0 {
         tx.prepare_cached("DELETE FROM ballot_bodies WHERE id = ?1")?
@@ -547,12 +684,54 @@ fn insert(
     insert_cts(tx, body, e, &row.digest, &row.cts)?;
     tx.prepare_cached("DELETE FROM ingest_refused WHERE election_id = ?1 AND pkg_digest = ?2")?
         .execute(params![e, d])?;
+    // The address is unlogged before its file appears there.
+    links.files.add_unlogged(eid, &staged.hash);
+    let dir = links
+        .files
+        .link(staged)
+        .map_err(|e| HubStoreError::Bodies(e.to_string()))?;
+    links.linked.push((*eid, staged.hash));
+    links.dirs.insert(dir);
     let queued = SubmitOutcome::Queued { seq: *seq };
     *seq = seq.saturating_add(1);
     Ok(queued)
 }
 
-/// A queued envelope as the worker offers it.
+/// The outcome of an envelope whose body address already has a row: the same bytes are queued
+/// or logged (unreachable after `existing`, which finds the package digest first).
+fn stored_at(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    hash: &Digest,
+) -> Result<SubmitOutcome, HubStoreError> {
+    let (e, h) = (eid.as_slice(), hash.as_slice());
+    let queued: Option<i64> = tx
+        .prepare_cached(
+            "SELECT q.seq FROM ingest_queue q JOIN ballot_bodies b ON b.id = q.body_id
+             WHERE b.election_id = ?1 AND b.body_hash = ?2",
+        )?
+        .query_row(params![e, h], |r| r.get(0))
+        .optional()?;
+    if let Some(seq) = queued {
+        return Ok(SubmitOutcome::AlreadyQueued { seq: u(seq) });
+    }
+    let logged: Option<(u32, u32)> = tx
+        .prepare_cached(
+            "SELECT p.batch_no, p.position FROM log_packages p JOIN ballot_bodies b
+             ON b.id = p.body_id WHERE b.election_id = ?1 AND b.body_hash = ?2",
+        )?
+        .query_row(params![e, h], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(match logged {
+        Some((batch_no, position)) => SubmitOutcome::AlreadyLogged { batch_no, position },
+        None => SubmitOutcome::Refused {
+            error: AdmissionError::DuplicatePackage,
+        },
+    })
+}
+
+/// A queued envelope as the worker offers it: its envelope without the proof, which stays in
+/// the body at `body_hash` (`len` bytes); `env_bytes` is what `MAX_BATCH_BYTES` counts of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queued {
     pub seq: u64,
@@ -561,18 +740,22 @@ pub struct Queued {
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
     pub cts: Vec<Vec<u8>>,
+    pub body_hash: Digest,
+    pub len: u32,
+    pub env_bytes: u64,
 }
 
 /// `(seq, received_at)` of the oldest `queued` rows, at most `max` and, after the first, no more
-/// than `max_bytes` in an offer as `batch_bytes` counts it.
+/// than `max_env_bytes` of envelopes without proofs, as `batch_public_bytes` counts them.
 pub fn queue_window(
     conn: &Connection,
     eid: &ElectionId,
     max: usize,
-    max_bytes: usize,
+    max_env_bytes: usize,
 ) -> Result<Vec<(u64, i64)>, HubStoreError> {
+    let max_bytes = max_env_bytes;
     let mut stmt = conn.prepare_cached(
-        "SELECT seq, bytes, received_at FROM ingest_queue
+        "SELECT seq, env_bytes, received_at FROM ingest_queue
          WHERE election_id = ?1 AND state = 'queued' ORDER BY seq LIMIT ?2",
     )?;
     let limit = i64::try_from(max).unwrap_or(i64::MAX);
@@ -596,17 +779,35 @@ pub fn queue_window(
     Ok(out)
 }
 
+/// A queued row that did not load: its body (read error or damaged, which the worker checks
+/// again) or its ciphertexts (damaged, refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damaged {
+    Body(u64),
+    Cts(u64),
+}
+
+impl Damaged {
+    pub fn seq(self) -> u64 {
+        match self {
+            Damaged::Body(s) | Damaged::Cts(s) => s,
+        }
+    }
+}
+
 /// The rows of `seqs` still in the queue, in that order, with their ciphertexts, and apart the
-/// seqs of rows whose body or ciphertexts are damaged, which the worker refuses.
+/// rows whose body or ciphertexts did not load.
 pub fn load_queued(
     conn: &Connection,
+    bodies: &dyn BodyStore,
     eid: &ElectionId,
     seqs: &[u64],
     nu: u8,
-) -> Result<(Vec<Queued>, Vec<u64>), HubStoreError> {
+) -> Result<(Vec<Queued>, Vec<Damaged>), HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT pkg_digest, voter_id, nonce, body_id FROM ingest_queue
-         WHERE election_id = ?1 AND seq = ?2",
+        "SELECT q.pkg_digest, q.voter_id, q.nonce, q.body_id, b.body_hash, b.len, q.env_bytes
+         FROM ingest_queue q JOIN ballot_bodies b ON b.id = q.body_id
+         WHERE q.election_id = ?1 AND q.seq = ?2",
     )?;
     let (mut out, mut damaged) = (Vec::with_capacity(seqs.len()), Vec::new());
     for seq in seqs {
@@ -614,26 +815,37 @@ pub fn load_queued(
         let row = stmt
             .query_row(params![eid.as_slice(), at], |r| {
                 Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, i64>(3)?,
+                    (
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ),
+                    (
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ),
                 ))
             })
             .optional()?;
-        let Some((d, v, n, body_id)) = row else {
+        let Some(((d, v, n, body_id), (hash, len, env_bytes))) = row else {
             continue;
         };
         // SPEC.md "Ingest queue": a damaged body is refused like damaged ciphertexts.
-        let Ok(envelope) = load_body(conn, body_id) else {
-            damaged.push(*seq);
+        let (Ok(envelope), Some(body_hash), Ok(len)) = (
+            load_envelope(conn, bodies, body_id),
+            hash.and_then(|h| Digest::try_from(h.as_slice()).ok()),
+            u32::try_from(len),
+        ) else {
+            damaged.push(Damaged::Body(*seq));
             continue;
         };
         let digest = d32(d)?;
         let cts = match body_cts(conn, body_id, nu) {
             Err(HubStoreError::Corrupt(why)) => {
                 tracing::error!(package = ?digest, why, "queued package ciphertexts damaged, not offered");
-                damaged.push(*seq);
+                damaged.push(Damaged::Cts(*seq));
                 continue;
             }
             r => r?,
@@ -645,9 +857,58 @@ pub fn load_queued(
             nonce: d32(n)?,
             envelope,
             cts,
+            body_hash,
+            len,
+            env_bytes: u(env_bytes),
         });
     }
     Ok((out, damaged))
+}
+
+/// One announced row: `(seq, package digest, body_hash, body length)`.
+pub type Announced = (u64, Digest, Digest, u32);
+
+/// The oldest unlogged queue rows from `from_seq` on, in `seq` order, at most `limit`, with
+/// `first_seq`, the `seq` of the oldest row still queued (`queue_head`).
+pub fn announce_rows(
+    conn: &Connection,
+    eid: &ElectionId,
+    from_seq: u64,
+    limit: usize,
+) -> Result<(u64, Vec<Announced>), HubStoreError> {
+    let head: Option<i64> = conn
+        .prepare_cached("SELECT queue_head FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?;
+    let first_seq = u(head.ok_or(HubStoreError::NotFound)?);
+    let mut stmt = conn.prepare_cached(
+        "SELECT q.seq, q.pkg_digest, b.body_hash, b.len FROM ingest_queue q
+         JOIN ballot_bodies b ON b.id = q.body_id
+         WHERE q.election_id = ?1 AND q.seq >= ?2 ORDER BY q.seq LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            eid.as_slice(),
+            i64::try_from(from_seq).unwrap_or(i64::MAX),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, d, h, len) = row?;
+        let h = h.ok_or(HubStoreError::Corrupt("body_hash"))?;
+        let len = u32::try_from(len).map_err(|_| HubStoreError::Corrupt("body len"))?;
+        out.push((u(seq), d32(d)?, d32(h)?, len));
+    }
+    Ok((first_seq, out))
 }
 
 /// Seqs of the `offered` rows in position order: the batch to offer again after a failed offer
@@ -703,7 +964,7 @@ pub fn offer(
 
 /// Takes row `seq` out of the queue with its ciphertexts and records `error` for its digest, in
 /// the caller's transaction. Returns the digest, `None` if the row is gone.
-fn refuse_in(
+pub(super) fn refuse_in(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     seq: u64,

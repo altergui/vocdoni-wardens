@@ -52,8 +52,16 @@ ael.Invariant("private_ciphertexts_stay_private") {
 ael.Invariant("hub_keeps_the_audit_core") {
     title = "The hub keeps the audit core"
     category = "security"
-    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, ballot proofs, the ballot policy, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
+    statement = "After an election's terminal state the hub's purge leaves exactly its audit core: log, voters, every logged envelope and the ballot proofs of the counted set (a Failed election keeps none), the ballot policy, frozen sets, freeze, partials and result, and the complaints a frozen Ready lists."
     description = "Refusals, the quarantine and unfrozen Readys go; the stored ballot policy stays; a Failed election keeps why it failed. The full audit and both receipt checks pass afterwards."
+    scope = [ref.component("hub")]
+}
+
+ael.Invariant("body_files_are_written_once") {
+    title = "Ballot body files are written once"
+    category = "security"
+    statement = "A hub gives a ballot body file its address only for a row it inserted, never changes it, and unlinks an address only when no row holds it, after the commit that freed it; a crash at any point leaves no file without its row and no row without its file."
+    description = "The request writes and fsyncs a temporary file; the writer hard-links it for an inserted row and fsyncs the directory before the commit; a second submission of the same bytes unlinks only its own temporary file; the start-up sweeps what a crash left."
     scope = [ref.component("hub")]
 }
 
@@ -78,6 +86,14 @@ ael.Invariant("wardens_keep_no_ballot_data") {
     category = "security"
     statement = "After its seed is destroyed a warden holds no ballot data of the election: only the election row and the publish-once messages."
     description = "The purge runs after the seed file is erased, never before, on every destruction path."
+    scope = [ref.component("warden")]
+}
+
+ael.Invariant("warden_acks_only_checked_bodies") {
+    title = "A warden acks only bodies it checked"
+    category = "security"
+    statement = "A warden acks a package only if it fetched the body the offer names, by address, and checked its eligibility, voter signature and proof itself, by end + CLOSE_SKEW of its own clock."
+    description = "The verified set records each checked body before EnvelopesChecked names it; a body that fails is refused from every source; the order-dependent checks run on the stored bytes at the offer."
     scope = [ref.component("warden")]
 }
 
@@ -158,6 +174,7 @@ ael.Component("hub") {
     preserves = [
         ref.invariant("private_ciphertexts_stay_private")
         ref.invariant("hub_keeps_the_audit_core")
+        ref.invariant("body_files_are_written_once")
         ref.invariant("group_objects_are_written_once")
         ref.invariant("shards_wait_for_their_group")
     ]
@@ -172,7 +189,7 @@ ael.Component("warden") {
         ael.Use(ref.component("crypto")) {purpose = "KEM decapsulation and signatures"}
     ]
     satisfies = [ref.requirement("ballot_privacy"), ref.requirement("post_election_retention")]
-    preserves = [ref.invariant("wardens_keep_no_ballot_data")]
+    preserves = [ref.invariant("wardens_keep_no_ballot_data"), ref.invariant("warden_acks_only_checked_bodies")]
 }
 
 ael.Component("csp") {
@@ -378,6 +395,18 @@ ael.Decision("verified_only_elections") {
     rejected_alternatives = {policy_directories = "No app or script can create elections when every hub and warden needs a file installed first.", dropping_the_flag_bit = "Changes every params digest and election id for no gain."}
 }
 
+ael.Decision("digest_only_custody") {
+    title = "Digest-only custody with addressed bodies"
+    statement = "The custody offer names each package by digest and body hash; members fetch and check each body, addressed by the hash of its exact bytes, before the offer, and the freeze binds the root of the checked body hashes."
+    rationale = "Offers that carried every proof to every member made hub egress and the single custody round the ingest bottleneck, while the trust each ack expresses needs only the checked bytes named."
+    governs = [ref.component("hub"), ref.component("warden"), ref.component("protocol")]
+    motivated_by = [ref.requirement("universal_verifiability")]
+    rejected_alternatives = {
+        push_bodies_on_the_session = "Keeps one copy per member on the hub's link, too slow for the targets."
+        unbound_bodies = "Without proofs_root a freeze quorum would not attest which proof bytes it checked."
+    }
+}
+
 ael.Decision("ballot_profile_p64x4") {
     title = "Ballot proofs under FRI profile P64x4"
     statement = "New ballot proofs use blowup 64, 4-to-1 folding, commit-phase grinding and caps of 32 digests (proof version 0xB6, protocol 13); P16x4 proofs of earlier elections are verified by auditors only."
@@ -457,6 +486,7 @@ impl.Bind(ref.invariant("private_ciphertexts_stay_private")) {
     verified_by = [
         impl.symbol("no_explorer_answer_holds_a_ciphertext", "crates/wardens-hub/tests/explorer.rs", "Scans every explorer route's answer for the live ciphertexts of logged, quarantined, rejected, queued and refused packages")
         impl.symbol("each_member_is_offered_only_its_own_ciphertexts", "crates/wardens-hub/tests/admission_nack.rs", "Each warden's custody offer holds only its own ciphertext")
+        impl.symbol("the_route_bytes_hold_none_of_the_ballots_ciphertexts", "crates/wardens-hub/tests/body_route.rs", "The body route's bytes for a submitted ballot hold none of its ciphertexts")
     ]
     unverified = [impl.Gap {reason = "The postcard protocol routes are not scanned for ciphertexts; a new route serving the cts table would pass."}]
 }
@@ -504,6 +534,14 @@ impl.Bind(ref.invariant("hub_keeps_the_audit_core")) {
         impl.symbol("a_finished_election_keeps_exactly_the_audit_core", "crates/wardens-hub/tests/retention.rs", "Every purged table holds only audit-core rows; the triggers refuse a live election's and a listed complaint")
         impl.symbol("a_failed_election_keeps_why_it_failed", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps its Readys, refused partials and flags")
         impl.symbol("verified_tally_and_voter_receipts", "crates/wardens-e2e/tests/e2e/verified_tally.rs", "The full audit with ballot proofs and both receipt checks pass on the purged hub")
+        impl.symbol("finished_purge_keeps_only_counted_proofs_on_disk", "crates/wardens-hub/tests/retention.rs", "Only the counted set's proofs stay on disk; the superseded and excluded packages keep their envelopes")
+        impl.symbol("failed_purge_keeps_no_proof", "crates/wardens-hub/tests/retention.rs", "A Failed election keeps every envelope and no proof")
+    ]
+}
+
+impl.Bind(ref.invariant("body_files_are_written_once")) {
+    verified_by = [
+        impl.symbol("same_bytes_twice_already_queued_keeps_the_first_rows_file", "crates/wardens-hub/tests/body_files.rs", "Two submissions of the same bytes: the second is AlreadyQueued, its temporary file goes and the first row's file stays")
     ]
 }
 
@@ -519,6 +557,15 @@ impl.Bind(ref.invariant("shards_wait_for_their_group")) {
     verified_by = [
         impl.symbol("a_manifest_is_checked_stored_once_and_opens_its_shard", "crates/wardens-hub/tests/groups.rs", "Ballots NotOpen without a manifest, close refused, results embargoed before the end")
         impl.symbol("a_four_shard_group_on_two_hubs_with_a_failed_shard_rerun", "crates/wardens-e2e/tests/e2e/groups.rs", "Real hubs and wardens: no early close or result, and an early close seen by a watcher is never counted")
+    ]
+}
+
+impl.Bind(ref.invariant("warden_acks_only_checked_bodies")) {
+    verified_by = [
+        impl.symbol("acks_only_bodies_verified_here", "crates/wardens-node/tests/verified_set.rs", "A body failing its proof gets BatchRejected, no row and no ack")
+        impl.symbol("a_rejected_body_fails_from_every_source", "crates/wardens-node/tests/verified_set.rs", "A rejected body is refused without a second read")
+        impl.symbol("a_body_verified_at_end_plus_skew_plus_1_is_refused_in_a_late_offer", "crates/wardens-node/tests/verified_set.rs", "The late rule reads verified_at")
+        impl.symbol("checked_is_sent_only_after_the_record_commits", "crates/wardens-node/tests/verified_set.rs", "EnvelopesChecked follows the record commit")
     ]
 }
 

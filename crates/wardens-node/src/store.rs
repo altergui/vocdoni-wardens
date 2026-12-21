@@ -169,8 +169,8 @@ CREATE TABLE IF NOT EXISTS quarantine_cts (
     FOREIGN KEY (election_id, pkg_digest)
         REFERENCES quarantine(election_id, pkg_digest) ON DELETE CASCADE
 ) STRICT;
--- Packages that passed this warden's custody checks in an offer before end + CLOSE_SKEW and are
--- not committed yet: after that deadline only offers of these are acked (SPEC.md "Custody").
+-- The verified set: bodies this warden fetched and checked, not committed yet; an offer is acked
+-- only from these, verified by end + CLOSE_SKEW (SPEC.md "Custody"; schema 18 columns).
 CREATE TABLE IF NOT EXISTS validated (
     election_id BLOB NOT NULL,
     pkg_digest  BLOB NOT NULL,
@@ -223,8 +223,6 @@ pub enum StoreError {
     VoterCap { position: u32, cap: u32 },
     #[error("batch {0} does not follow a committed batch")]
     NotNext(u32),
-    #[error("{cap} packages await a late re-admission already; no room to record this offer's")]
-    ValidatedFull { cap: u64 },
     /// The election's seed is destroyed and its own ciphertexts deleted: none is written again.
     #[error("election {0:?} is destroyed: no ciphertext of it is stored")]
     Destroyed(ElectionId),
@@ -294,9 +292,9 @@ CREATE TRIGGER IF NOT EXISTS election_policies_written_once BEFORE UPDATE ON ele
 BEGIN SELECT RAISE(ABORT, 'a ballot policy is written once'); END;
 "#;
 
-/// Run by the 14-16 to 17 migration only: the cached outgoing messages hold protocol 11 variant
-/// indices (a stored Ready would decode as another message). Every election of a migrated file
-/// is terminal, so none is sent again; the append-only triggers come back as they were.
+/// Run by the migrations only: cached messages and acked freezes hold an older protocol's
+/// encoding. Every election of a migrated file is terminal, so none is sent again; the
+/// append-only triggers come back as they were.
 const DROP_CACHED_MESSAGES_17: &str = r#"
 DELETE FROM exclusion_report;
 DROP TRIGGER freeze_ack_no_delete;
@@ -309,13 +307,49 @@ CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_outpu
 BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
 "#;
 
-/// Schema version kept in `PRAGMA user_version`. Versions 14 to 16 are migrated on open unless
-/// [`upgrade_refusal`] names an election; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 17;
+/// What schema 18 adds to 17 (protocol 14): each package's body address, and the verified set's
+/// body, verification time and announced position. A body goes with the last `validated` row
+/// referencing it unless a package does; `downgrade_to_17` undoes it.
+pub const NODE_SCHEMA_18: &str = r#"
+ALTER TABLE packages ADD COLUMN body_hash BLOB
+    CHECK (body_hash IS NULL OR length(body_hash) = 32);
+ALTER TABLE validated ADD COLUMN body_hash BLOB;
+ALTER TABLE validated ADD COLUMN body_id INTEGER REFERENCES package_bodies(id);
+ALTER TABLE validated ADD COLUMN verified_at INTEGER;
+ALTER TABLE validated ADD COLUMN ann_seq INTEGER;
+CREATE INDEX IF NOT EXISTS validated_by_verified ON validated(election_id, verified_at);
+CREATE INDEX IF NOT EXISTS validated_by_ann_seq ON validated(election_id, ann_seq)
+    WHERE ann_seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS validated_by_body ON validated(body_id) WHERE body_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS package_bodies_freed_by_validated AFTER DELETE ON validated
+WHEN OLD.body_id IS NOT NULL
+BEGIN
+    DELETE FROM package_bodies WHERE id = OLD.body_id
+        AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = OLD.body_id)
+        AND NOT EXISTS (SELECT 1 FROM validated WHERE body_id = OLD.body_id);
+END;
+"#;
 
-/// Why a schema 14 to 16 file cannot move to 17: an election still running, or one without
-/// `FLAG_VERIFIED` (finished included); a build of 17 can neither serve nor read them. The
-/// first such election and the count, `None` when there is none.
+/// `validated` as schema 17 has it (in [`NODE_SCHEMA`]), re-created by `downgrade_to_17`.
+const VALIDATED_17: &str = r#"
+CREATE TABLE validated (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    cast_at     INTEGER NOT NULL,                 -- header cast_at, as in `packages`
+    seq         INTEGER NOT NULL,                 -- the voter's validation order; refreshed on re-validation
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS validated_by_voter ON validated(election_id, voter_id, seq);
+"#;
+
+/// Schema version kept in `PRAGMA user_version`. Versions 14 to 17 are migrated on open unless
+/// [`upgrade_refusal`] names an election; any other is refused.
+pub const NODE_SCHEMA_VERSION: i64 = 18;
+
+/// Why a schema 14 to 17 file cannot move to 18: an election still running, or one without
+/// `FLAG_VERIFIED` (finished included); this build can neither serve nor read them. The first
+/// such election and the count, `None` when there is none.
 pub fn upgrade_refusal(conn: &Connection) -> Result<Option<String>, StoreError> {
     let live = ids(
         conn,
@@ -389,7 +423,7 @@ pub fn suite_refusal(conn: &Connection) -> Result<Option<String>, StoreError> {
 }
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_17`]; a version 14 to 16 file is migrated in the
+/// file gets [`NODE_SCHEMA`] to [`NODE_SCHEMA_18`]; a version 14 to 17 file is migrated in the
 /// transaction that reads its version, after [`upgrade_refusal`] found nothing; any other
 /// version, or a refusal, leaves the file as it is. The own ciphertexts of elections already
 /// destroyed are deleted before it is used (idempotent).
@@ -433,9 +467,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             tx.execute_batch(NODE_SCHEMA_15)?;
             tx.execute_batch(NODE_SCHEMA_16)?;
             tx.execute_batch(NODE_SCHEMA_17)?;
+            tx.execute_batch(NODE_SCHEMA_18)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
-        14..=16 => {
+        14..=17 => {
             // Checked again under the write lock: the file may have changed since.
             if let Some(why) = upgrade_refusal(&tx)? {
                 return Err(StoreError::Schema(format!(
@@ -448,8 +483,12 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
             if version <= 15 {
                 tx.execute_batch(NODE_SCHEMA_16)?;
             }
-            tx.execute_batch(NODE_SCHEMA_17)?;
+            if version <= 16 {
+                tx.execute_batch(NODE_SCHEMA_17)?;
+            }
+            // Protocol 13 changed the stored `Freeze` and messages, as 12 did (P5).
             tx.execute_batch(DROP_CACHED_MESSAGES_17)?;
+            tx.execute_batch(NODE_SCHEMA_18)?;
             tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
         }
         v => {
@@ -926,6 +965,9 @@ pub struct PackageRow {
     pub bytes: Vec<u8>,
     /// This warden's `ct_i`, checked against the public form's `cd_i` before it is stored.
     pub own_ct: Vec<u8>,
+    /// The address of the body this warden checked the package from (`None` only in tests of
+    /// the store alone); the freeze's `proofs_root` is recomputed from it.
+    pub body_hash: Option<Digest>,
 }
 
 /// A row of `elections`, decoded.
@@ -1272,19 +1314,57 @@ pub fn check_upgrade(path: &std::path::Path) -> Result<String, StoreError> {
             "schema {v}: start refused: {why}"
         )));
     }
+    let bodies = "the body address of each package and the verified set's columns; cached \
+                  messages of finished elections are dropped";
     Ok(match v {
         _ if v == to => format!("schema {v}: nothing to do"),
         14 | 15 => format!(
-            "schema {v} to {to}: adds package_bodies and election_policies; stored packages \
-             keep their bytes in package_blobs until the purge"
+            "schema {v} to {to}: adds package_bodies, election_policies and {bodies}; stored \
+             packages keep their bytes in package_blobs until the purge"
         ),
-        16 => format!("schema {v} to {to}: adds election_policies"),
+        16 => format!("schema {v} to {to}: adds election_policies and {bodies}"),
+        17 => format!("schema {v} to {to}: adds {bodies}"),
         _ => {
             return Err(StoreError::Schema(format!(
                 "schema {v}: this build reads 14 to {to}"
             )));
         }
     })
+}
+
+/// Takes a schema 18 file back to 17 (`warden downgrade-schema 17`) in one transaction, refused
+/// while an election is live. `validated.body_id` has a foreign key, which `DROP COLUMN` refuses:
+/// the table is re-created as 17 has it, keeping its 17 columns; bodies only it held go.
+pub fn downgrade_to_17(path: &std::path::Path) -> Result<(), StoreError> {
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v != 18 {
+        return Err(StoreError::Schema(format!(
+            "version {v}: only a version 18 file goes back to 17"
+        )));
+    }
+    if let Some(why) = upgrade_refusal(&tx)? {
+        return Err(StoreError::Schema(format!(
+            "schema 18 to 17 refused: {why}"
+        )));
+    }
+    tx.execute_batch(&format!(
+        "DROP TRIGGER package_bodies_freed_by_validated;
+         CREATE TEMP TABLE validated_17 AS
+             SELECT election_id, pkg_digest, voter_id, cast_at, seq FROM validated;
+         DROP TABLE validated;
+         {VALIDATED_17}
+         INSERT INTO validated SELECT * FROM temp.validated_17;
+         DROP TABLE temp.validated_17;
+         DELETE FROM package_bodies
+             WHERE NOT EXISTS (SELECT 1 FROM packages p WHERE p.body_id = package_bodies.id);
+         ALTER TABLE packages DROP COLUMN body_hash;
+         PRAGMA user_version = 17;"
+    ))?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Takes a schema 16 file back to 15 (`warden downgrade-schema 15`): every body goes back to
@@ -1333,7 +1413,15 @@ pub fn downgrade_to_15(path: &std::path::Path, chunk: u64) -> Result<(), StoreEr
             )?;
             freed.push(id);
         }
-        free_bodies(&tx, &freed)?;
+        // Schema 16 has no verified-set reference to check.
+        let mut free = tx.prepare_cached(
+            "DELETE FROM package_bodies WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)",
+        )?;
+        for id in &freed {
+            free.execute([id])?;
+        }
+        drop(free);
         tx.commit()?;
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
@@ -1451,39 +1539,113 @@ pub fn truncate_wal(conn: &Connection) -> Result<bool, StoreError> {
     })? == 0)
 }
 
-/// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
-/// complaints"); see [`validated_cap`].
-pub const MIN_VALIDATED: u64 = 1 << 16;
-
-/// Validated packages kept per voter: recording one more evicts the voter's least recently
-/// validated (SPEC.md "Admission-time complaints").
+/// Verified-set rows kept per voter: recording one more evicts the voter's least recently
+/// verified (SPEC.md "Custody", "Bounds").
 pub const VALIDATED_PER_VOTER: u64 = 4;
 
-/// Backstop on the validated packages of an election of voter cap N: max(2^16, K·N), K =
-/// [`VALIDATED_PER_VOTER`]. Only an issuer admitting more than N voters reaches it.
-pub fn validated_cap(voter_cap: u32) -> u64 {
-    MIN_VALIDATED.max(VALIDATED_PER_VOTER * u64::from(voter_cap))
+/// Verified-set rows per election outside a pending batch, `2 × ANNOUNCE_WINDOW`; only offer and
+/// catch-up fetches are recorded past it, at most `MAX_BATCH_PACKAGES` (SPEC.md "Bounds").
+pub const VERIFIED_SET_BOUND: u64 = 2 * wardens_protocol::wire::ANNOUNCE_WINDOW;
+
+/// One body that passed its check, to record in the verified set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedIn {
+    pub pkg_digest: Digest,
+    pub body_hash: Digest,
+    pub voter_id: VoterId,
+    pub cast_at: u64,
+    /// This warden's clock (unix s) at the end of the check.
+    pub verified_at: u64,
+    /// The row's announced `seq`; `None` for an offer or catch-up fetch.
+    pub ann_seq: Option<u64>,
+    /// The package's public form.
+    pub package: Vec<u8>,
 }
 
-/// One package that passed custody: its digest, voter id and header `cast_at`.
-pub type ValidatedIn = (Digest, VoterId, u64);
+/// What [`record_verified`] did with one body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// In the set: written now, or held already with this body.
+    Held,
+    /// Its package is logged here: a replay, kept nowhere.
+    Committed,
+    /// A pre-verification over [`VERIFIED_SET_BOUND`]: not recorded (`Unavailable`).
+    OverBound,
+    /// The election is unknown here or destroyed.
+    Gone,
+}
 
-/// Records packages that passed custody in an offer received before `end + CLOSE_SKEW`, in the
-/// caller's transaction, as each voter's most recently validated, keeping at most
-/// [`VALIDATED_PER_VOTER`] per voter. Past `cap` the offer is refused and the caller rolls back.
-pub fn record_validated(
+/// Outcome per body, in order, and the rows evicted to make room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordedGroup {
+    pub outcomes: Vec<Recorded>,
+    pub evicted: u64,
+}
+
+/// `validated` rows of `?1` whose package is in no pending batch.
+const OUTSIDE_PENDING: &str = "NOT EXISTS (SELECT 1 FROM packages p JOIN batches b
+         ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+     WHERE p.election_id = validated.election_id AND p.pkg_digest = validated.pkg_digest
+         AND b.committed = 0)";
+
+fn held_outside_pending(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
-    packages: &[ValidatedIn],
-    cap: u64,
-) -> Result<(), StoreError> {
-    let mut exists =
-        tx.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
+) -> Result<u64, StoreError> {
+    let n: i64 = tx
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM validated WHERE election_id = ?1 AND {OUTSIDE_PENDING}"
+        ))?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    u64::try_from(n).map_err(|_| StoreError::Corrupt("validated"))
+}
+
+/// Records verified bodies of `eid` in the caller's transaction (SPEC.md "Custody", "Bounds"),
+/// [`VALIDATED_PER_VOTER`] rows per voter. A pre-verification over [`VERIFIED_SET_BOUND`] first
+/// drops rows whose announced `seq` is below `first_seq` (gone from the hub's queue), then is not
+/// recorded.
+pub fn record_verified(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    rows: &[VerifiedIn],
+    first_seq: Option<u64>,
+) -> Result<RecordedGroup, StoreError> {
+    let mut out = RecordedGroup::default();
+    let live: Option<i64> = tx
+        .query_row(
+            "SELECT secrets_destroyed FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if live != Some(0) {
+        out.outcomes = vec![Recorded::Gone; rows.len()];
+        return Ok(out);
+    }
+    let mut held_body = tx.prepare_cached(
+        "SELECT body_hash FROM validated WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    let mut committed = tx.prepare_cached(
+        "SELECT 1 FROM packages p JOIN batches b
+             ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1",
+    )?;
+    let mut body = tx.prepare_cached(
+        "INSERT INTO package_bodies (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)
+         ON CONFLICT (election_id, pkg_digest) DO NOTHING",
+    )?;
+    let mut body_id = tx.prepare_cached(
+        "SELECT id FROM package_bodies WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    // A new body for a digest held already replaces it, as a re-verification.
     let mut upsert = tx.prepare_cached(
-        "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq)
+        "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq, body_hash,
+             body_id, verified_at, ann_seq)
          VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(MAX(seq), 0) + 1 FROM validated
-                                  WHERE election_id = ?1 AND voter_id = ?3))
-         ON CONFLICT (election_id, pkg_digest) DO UPDATE SET seq = excluded.seq",
+                                  WHERE election_id = ?1 AND voter_id = ?3), ?5, ?6, ?7, ?8)
+         ON CONFLICT (election_id, pkg_digest) DO UPDATE SET seq = excluded.seq,
+             body_hash = excluded.body_hash, body_id = excluded.body_id,
+             verified_at = excluded.verified_at, ann_seq = excluded.ann_seq",
     )?;
     let mut evict = tx.prepare_cached(
         "DELETE FROM validated WHERE election_id = ?1 AND voter_id = ?2 AND seq <=
@@ -1491,44 +1653,193 @@ pub fn record_validated(
               ORDER BY seq DESC LIMIT 1 OFFSET ?3)",
     )?;
     let k = i64::try_from(VALIDATED_PER_VOTER).map_err(|_| StoreError::Corrupt("validated"))?;
-    let mut grown = false;
-    for (d, v, cast_at) in packages {
-        let p = params![eid.as_slice(), d.as_slice()];
-        let new = !exists.exists(p)?;
+    // An upper bound of the rows outside pending batches, counted exactly only near the bound.
+    let mut held: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    let bound = i64::try_from(VERIFIED_SET_BOUND).map_err(|_| StoreError::Corrupt("bound"))?;
+    let (mut exact, mut dropped) = (false, false);
+    for v in rows {
+        let p = params![eid.as_slice(), v.pkg_digest.as_slice()];
+        let had: Option<Vec<u8>> = held_body.query_row(p, |r| r.get(0)).optional()?.flatten();
+        if had.as_deref() == Some(v.body_hash.as_slice()) {
+            out.outcomes.push(Recorded::Held);
+            continue;
+        }
+        if committed.exists(p)? {
+            out.outcomes.push(Recorded::Committed);
+            continue;
+        }
+        // Offer and catch-up fetches go at most `MAX_BATCH_PACKAGES` over the bound.
+        let limit = match v.ann_seq {
+            Some(_) => bound,
+            None => bound + i64::from(wardens_protocol::wire::MAX_BATCH_PACKAGES),
+        };
+        if had.is_none() && held >= limit {
+            if !exact {
+                held = i64::try_from(held_outside_pending(tx, eid)?).unwrap_or(i64::MAX);
+                exact = true;
+            }
+            if held >= limit
+                && !dropped
+                && let Some(first) = first_seq
+            {
+                let n = tx.execute(
+                    &format!(
+                        "DELETE FROM validated WHERE election_id = ?1 AND ann_seq < ?2
+                         AND {OUTSIDE_PENDING}"
+                    ),
+                    params![eid.as_slice(), i64::try_from(first).unwrap_or(i64::MAX)],
+                )?;
+                out.evicted += n as u64;
+                held = i64::try_from(held_outside_pending(tx, eid)?).unwrap_or(i64::MAX);
+                dropped = true;
+            }
+            if held >= limit {
+                out.outcomes.push(Recorded::OverBound);
+                continue;
+            }
+        }
+        body.execute(params![eid.as_slice(), v.pkg_digest.as_slice(), v.package])?;
+        let id: i64 = body_id.query_row(p, |r| r.get(0))?;
         upsert.execute(params![
             eid.as_slice(),
-            d.as_slice(),
-            v.as_slice(),
-            i64::try_from(*cast_at).unwrap_or(i64::MAX)
+            v.pkg_digest.as_slice(),
+            v.voter_id.as_slice(),
+            i64::try_from(v.cast_at).unwrap_or(i64::MAX),
+            v.body_hash.as_slice(),
+            id,
+            i64::try_from(v.verified_at).unwrap_or(i64::MAX),
+            v.ann_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
         ])?;
-        let evicted = evict.execute(params![eid.as_slice(), v.as_slice(), k])?;
-        grown |= new && evicted == 0;
-    }
-    if grown {
-        let held: i64 = tx
-            .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
-            .query_row(params![eid.as_slice()], |r| r.get(0))?;
-        if u64::try_from(held).map_err(|_| StoreError::Corrupt("validated"))? > cap {
-            return Err(StoreError::ValidatedFull { cap });
+        let evicted = evict.execute(params![eid.as_slice(), v.voter_id.as_slice(), k])?;
+        out.evicted += evicted as u64;
+        if had.is_none() {
+            held += 1;
         }
+        held -= evicted as i64;
+        out.outcomes.push(Recorded::Held);
+    }
+    Ok(out)
+}
+
+/// Rows of the verified set, all elections (the `verified_set_entries` gauge).
+pub fn verified_entries(conn: &Connection) -> Result<u64, StoreError> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM validated", [], |r| r.get(0))?;
+    u64::try_from(n).map_err(|_| StoreError::Corrupt("validated"))
+}
+
+/// A body an offer or a batch names, held here: its package's public form, and when it was
+/// verified (`None` for a package of a pending batch, acked in time).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBody {
+    pub package: Vec<u8>,
+    pub verified_at: Option<u64>,
+}
+
+/// For each `(pkg_digest, body_hash)`, the verified-set row with that body, else a package of a
+/// pending batch with it (SPEC.md "Custody", step 2), or of any stored batch if `logged`: catch-up
+/// then refuses a replay as the store's repeat check does.
+pub fn held_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+    items: &[(Digest, Digest)],
+    logged: bool,
+) -> Result<Vec<Option<HeldBody>>, StoreError> {
+    let mut set = conn.prepare_cached(
+        "SELECT d.bytes, v.verified_at FROM validated v JOIN package_bodies d ON d.id = v.body_id
+         WHERE v.election_id = ?1 AND v.pkg_digest = ?2 AND v.body_hash = ?3",
+    )?;
+    let mut pending = conn.prepare_cached(
+        "SELECT d.bytes FROM packages p
+         JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         JOIN package_bodies d ON d.id = p.body_id
+         WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND p.body_hash = ?3
+             AND (b.committed = 0 OR ?4)
+         LIMIT 1",
+    )?;
+    let mut out = Vec::with_capacity(items.len());
+    for (d, h) in items {
+        let p = params![eid.as_slice(), d.as_slice(), h.as_slice()];
+        let row = set
+            .query_row(p, |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?;
+        let held = match row {
+            Some((package, at)) => Some(HeldBody {
+                package,
+                verified_at: Some(at.and_then(|t| u64::try_from(t).ok()).unwrap_or(u64::MAX)),
+            }),
+            None => pending
+                .query_row(
+                    params![eid.as_slice(), d.as_slice(), h.as_slice(), logged],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .map(|package| HeldBody {
+                    package,
+                    verified_at: None,
+                }),
+        };
+        out.push(held);
+    }
+    Ok(out)
+}
+
+/// For each `(pkg_digest, body_hash)`, whether the verified set holds it with that body.
+pub fn verified_bodies(
+    conn: &Connection,
+    eid: &ElectionId,
+    items: &[(Digest, Digest)],
+) -> Result<Vec<bool>, StoreError> {
+    let mut q = conn.prepare_cached(
+        "SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2 AND body_hash = ?3",
+    )?;
+    (items.iter())
+        .map(|(d, h)| Ok(q.exists(params![eid.as_slice(), d.as_slice(), h.as_slice()])?))
+        .collect()
+}
+
+/// Marks the verified-set rows of acked packages the voter's most recent, so a held ballot's
+/// re-admission keeps it (SPEC.md "Admission-time complaints").
+fn refresh_validated(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "UPDATE validated SET seq = (SELECT MAX(seq) + 1 FROM validated
+                                     WHERE election_id = ?1 AND voter_id = ?3)
+         WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    for p in packages {
+        stmt.execute(params![
+            eid.as_slice(),
+            p.digest.as_slice(),
+            p.voter_id.as_slice()
+        ])?;
     }
     Ok(())
 }
 
-/// True if every digest passed custody here before `end + CLOSE_SKEW` and is not committed.
-pub fn all_validated(
+/// The `body_hash` of each package of stored batch `n` (pending or committed), by position.
+pub fn batch_body_hashes(
     conn: &Connection,
     eid: &ElectionId,
-    digests: &[Digest],
-) -> Result<bool, StoreError> {
-    let mut known =
-        conn.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
-    for d in digests {
-        if !known.exists(params![eid.as_slice(), d.as_slice()])? {
-            return Ok(false);
-        }
+    n: u32,
+) -> Result<Vec<Option<Digest>>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT body_hash FROM packages WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        r.get::<_, Option<Vec<u8>>>(0)
+    })?;
+    let mut out = Vec::new();
+    for h in rows {
+        out.push(h?.map(|h| to32(h, "body_hash")).transpose()?);
     }
-    Ok(true)
+    Ok(out)
 }
 
 /// A committed package supersedes its voter's packages cast no later (SPEC.md "Ballot order"):
@@ -1677,8 +1988,8 @@ fn insert_batch(
     )?;
     let mut meta = tx.prepare_cached(
         "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce,
-             cast_at, body_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             cast_at, body_id, body_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     // A body the election holds already (a replaced offer, a caught-up batch equal to the
     // pending one) is not written again.
@@ -1709,7 +2020,8 @@ fn insert_batch(
             p.voter_id.as_slice(),
             p.nonce.as_ref().map(|x| x.as_slice()),
             i64::try_from(p.cast_at).unwrap_or(i64::MAX),
-            id
+            id,
+            p.body_hash.as_ref().map(|h| h.as_slice())
         ])?;
         ct.execute(params![eid.as_slice(), n, pos, p.own_ct])?;
     }
@@ -1736,12 +2048,13 @@ fn pending_bodies(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Deletes those of `ids` that no package references any more, in the caller's transaction,
-/// after the replacing batch is in (SPEC.md "Custody").
+/// Deletes those of `ids` that no package or verified-set row references any more, in the
+/// caller's transaction, after the replacing batch is in (SPEC.md "Custody").
 fn free_bodies(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), StoreError> {
     let mut stmt = tx.prepare_cached(
         "DELETE FROM package_bodies WHERE id = ?1
-         AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)",
+         AND NOT EXISTS (SELECT 1 FROM packages WHERE body_id = ?1)
+         AND NOT EXISTS (SELECT 1 FROM validated WHERE body_id = ?1)",
     )?;
     for id in ids {
         stmt.execute([id])?;
@@ -1961,6 +2274,7 @@ pub fn store_pending(
     )?;
     insert_batch(&tx, eid, n, prev_head, d_b, None, packages, voters)?;
     free_bodies(&tx, &replaced)?;
+    refresh_validated(&tx, eid, packages)?;
     tx.commit()?;
     Ok(())
 }
@@ -2315,6 +2629,29 @@ pub fn logged_packages(
             },
             Status::parse(status)?,
         ));
+    }
+    Ok(out)
+}
+
+/// The `body_hash` stored with each of `packages` (by position), in order; `None` for a package
+/// stored without one.
+pub fn body_hashes(
+    conn: &Connection,
+    eid: &ElectionId,
+    packages: &[LoggedPackage],
+) -> Result<Vec<Option<Digest>>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT body_hash FROM packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+    )?;
+    let mut out = Vec::with_capacity(packages.len());
+    for p in packages {
+        let h: Option<Vec<u8>> = stmt
+            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        out.push(h.map(|h| to32(h, "body_hash")).transpose()?);
     }
     Ok(out)
 }

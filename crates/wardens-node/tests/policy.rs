@@ -105,7 +105,11 @@ async fn a_stored_policy_that_no_longer_registers_gets_no_ack() {
     let b = vec![h.ballot(0, &[1])];
     let (code, detail) = refused(h.node.handle_push(h.offer(0, h.head, &b)).await);
     assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
-    assert!(detail.contains("not registered"), "{detail}");
+    // The body's proof check fails here ("not registered"), named as the admission reason.
+    assert!(
+        detail.contains("package 0: its body fails its check here (BatchRejected): InvalidProof"),
+        "{detail}"
+    );
 }
 
 /// SPEC.md "Retention": the purge of a destroyed election deletes its stored policy and the

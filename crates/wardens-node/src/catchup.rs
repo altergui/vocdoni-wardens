@@ -5,15 +5,15 @@
 //! every certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent. The local
 //! committed log is already verified, so only the entries after it are verified (chained from the
 //! local head), and nothing is fetched when the hub reports the local `(count, head)`. Every
-//! envelope is checked as for a custody offer: census, voter signature and proof. A batch is stored
+//! envelope comes from the verified set, as for a custody offer: a body the batch names that the
+//! set lacks is fetched and checked first (census, voter signature and proof). A batch is stored
 //! only with a bound own ciphertext for each of its packages, in one transaction, and committed
 //! packages that lack theirs are repaired even when the public log is in sync.
 use wardens_crypto::Digest;
 use wardens_protocol::ElectionId;
-use wardens_protocol::admission::check_batch;
 use wardens_protocol::batch::{batch_digest, verify_log_from};
 use wardens_protocol::ceremony::WardenElectionKey;
-use wardens_protocol::package::kem_ct_digest;
+use wardens_protocol::package::{kem_ct_digest, pkg_digest};
 use wardens_protocol::wire::{ErrorCode, decode, hex32};
 
 use crate::custody::{cd_of, package_rows};
@@ -167,7 +167,9 @@ impl<A: HubApi> Node<A> {
                 })
                 .await?;
             if mine {
-                crate::locked(&self.core.checked_offers).remove(&eid);
+                if let Some(c) = crate::locked(&self.core.checked_offers).get_mut(&eid) {
+                    c.committed();
+                }
                 entries.next();
                 count += 1;
                 tracing::info!(election = %hex32(&eid), batch = n, "pending batch committed from the log");
@@ -190,22 +192,36 @@ impl<A: HubApi> Node<A> {
             }
             crate::custody::check_batch_size(&b.envelopes)
                 .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
-            let core = self.core.clone();
-            let params = self.core.with_csp_key(row.params.clone());
+            if b.body_hashes.len() != b.envelopes.len() {
+                return Err(verify_err(format!(
+                    "batch {n}: not one body address per package"
+                )));
+            }
+            // Each body the batch names, from the verified set or fetched and checked now; the
+            // envelope served must hold its package.
+            let items = (b.envelopes.iter().map(|e| pkg_digest(&e.package)))
+                .zip(b.body_hashes.iter().copied())
+                .collect();
+            let bodies = self.bodies_of(&row, items, true, true).await?;
+            if let Some((pos, code, why)) = bodies.rejected {
+                self.core.metrics.batch_refused();
+                let detail = crate::custody::rejected_detail(pos, code, why);
+                return Err(verify_err(format!("batch {n}: {detail}")));
+            }
+            let mut packages = Vec::with_capacity(bodies.held.len());
+            for (held, public) in bodies.held.into_iter().zip(&b.envelopes) {
+                let held =
+                    held.ok_or_else(|| verify_err(format!("batch {n}: a body is missing")))?;
+                if held.package != public.package || public.validity_proof.is_some() {
+                    return Err(verify_err(format!(
+                        "batch {n}: a body is not the envelope served"
+                    )));
+                }
+                packages.push(held.package);
+            }
+            let body_hashes = b.body_hashes;
+            let params = row.params.clone();
             let check = blocking(move || {
-                let census = core.batch_census(&params, &b.envelopes)?;
-                check_batch(
-                    &params,
-                    census.as_ref(),
-                    Some(&*core.validator),
-                    &b.envelopes,
-                    crate::OFFER_FORM,
-                )
-                .map_err(|e| {
-                    core.metrics.batch_refused();
-                    verify_err(format!("batch {n}: {e}"))
-                })?;
-                let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
                 // The certificate was verified with the log entry it equals: only `K` and `D_b`
                 // are left to recompute from the bytes.
                 let digests = crate::custody::offered_package_digests(&packages);
@@ -234,9 +250,11 @@ impl<A: HubApi> Node<A> {
             let cts = self
                 .fetch_own_cts(&row, n, &entry.d_b, &digests, &cds)
                 .await?;
-            let rows = blocking(move || Ok(package_rows(packages, cts).map(|(_, rows)| rows)))
-                .await?
-                .ok_or_else(|| verify_err(format!("batch {n}: own ciphertexts miscounted")))?;
+            let rows = blocking(move || {
+                Ok(package_rows(packages, cts, &body_hashes).map(|(_, rows)| rows))
+            })
+            .await?
+            .ok_or_else(|| verify_err(format!("batch {n}: own ciphertexts miscounted")))?;
             let cap = row.params.voter_cap();
             self.core
                 .db(move |c| store::store_committed(c, &eid, &entry, &rows, cap))

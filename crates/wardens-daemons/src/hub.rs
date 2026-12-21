@@ -29,7 +29,8 @@ pub struct HubArgs {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long, required_unless_present_any = ["downgrade_schema", "vacuum", "check_upgrade", "check_bodies"])]
     pub registry: Option<PathBuf>,
-    /// Takes the database in `--data-dir` back to this schema version and exits: 20 from 21 with
+    /// Takes the database in `--data-dir` back to this schema version and exits: 22 from 23
+    /// while no election was created at 23 (the body files go back into hub.db), 20 from 21 with
     /// no group object, 19 from 20 once no live election holds a ballot, 18 from 19, or 17 from
     /// 18 with an empty ingest queue only. Schema 22 does not go back (SPEC.md "Rollback").
     #[arg(long, value_name = "VERSION")]
@@ -43,8 +44,9 @@ pub struct HubArgs {
     #[arg(long, conflicts_with_all = ["downgrade_schema", "vacuum"])]
     pub check_upgrade: bool,
     /// Offline: checks every ballot body of hub.db, or of one election (hex id), against its
-    /// row's package digest, lists any damage and exits non-zero if there is (SPEC.md "Ingest
-    /// queue").
+    /// row's package digest, hashes every body file against its address and sizes every
+    /// envelope file, lists any damage, stray file or missing file and exits non-zero if there
+    /// is (SPEC.md "Ingest queue").
     #[arg(long, value_name = "ELECTION", num_args = 0..=1, default_missing_value = "",
         conflicts_with_all = ["downgrade_schema", "vacuum", "check_upgrade"])]
     pub check_bodies: Option<String>,
@@ -172,6 +174,20 @@ pub struct HubArgs {
     /// an `Origin` header (default 4).
     #[arg(long)]
     pub heavy_reads: Option<usize>,
+    /// The oldest queued ballot is offered anyway this long after its announcement if q members
+    /// have not reported it verified (default 2000).
+    #[arg(long)]
+    pub ready_wait_ms: Option<u64>,
+    /// Ballot body reads served at once without a member's fetch token (default 8).
+    #[arg(long)]
+    pub body_reads: Option<usize>,
+    /// Bytes per second of those reads, hub-wide, while an election takes ballots or drains its
+    /// queue (default 16 MiB/s).
+    #[arg(long)]
+    pub body_read_rate: Option<u64>,
+    /// The same rate at other times (default: unlimited).
+    #[arg(long)]
+    pub body_read_rate_idle: Option<u64>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -186,6 +202,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
     use wardens_hub::store;
     if let Some(v) = args.downgrade_schema {
         let r = match v {
+            22 => store::downgrade_to_22(&db, store::MOVE_CHUNK_BYTES).map_err(Into::into),
             21 => Err(anyhow!(
                 "schema 22 does not go back to 21: keep this build, or wipe the data directory \
                  and run the previous one"
@@ -195,7 +212,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
             18 => store::downgrade_to_18(&db).map_err(Into::into),
             17 => store::downgrade_to_17(&db).map_err(Into::into),
             _ => Err(anyhow!(
-                "only --downgrade-schema 20, 19, 18 or 17 is supported"
+                "only --downgrade-schema 22, 20, 19, 18 or 17 is supported"
             )),
         };
         return Some(
@@ -233,7 +250,7 @@ pub fn offline(args: &HubArgs) -> Option<anyhow::Result<()>> {
                 "{} damaged ballot bodies",
                 problems.len()
             );
-            println!("hub.db: every ballot body holds its package");
+            println!("hub.db: every ballot body holds its package and matches its file");
             Ok(())
         })());
     }
@@ -347,6 +364,16 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.heavy_reads {
         cfg.heavy_reads = n;
     }
+    if let Some(ms) = args.ready_wait_ms {
+        cfg.ready_wait = Duration::from_millis(ms);
+    }
+    if let Some(n) = args.body_reads {
+        cfg.body_reads = n;
+    }
+    if let Some(n) = args.body_read_rate {
+        cfg.body_read_rate = n;
+    }
+    cfg.body_read_rate_idle = args.body_read_rate_idle;
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
     secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);

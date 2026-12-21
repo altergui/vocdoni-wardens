@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
+use wardens_node::metrics::{FetchFailure, FetchSource};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
 use wardens_sdk::SdkError;
@@ -75,21 +76,29 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // Over MAX_BATCH_BYTES with its proofs (7 x 7 MiB): refused before admission.
+    // Proofs do not count toward MAX_BATCH_BYTES, only the public bytes do: 7 x 7 MiB of
+    // proofs is one request, and the hub refuses it per ballot (not a valid proof), not for size.
     let mut big = build_ballots(&e.keys, &votes[..7]).await;
     for b in &mut big {
         b.validity_proof = Some(vec![0; 7 << 20]);
     }
+    assert_eq!(wardens_sdk::split_for_submission(big.clone()).len(), 1);
     let req = SubmitBatch {
         election_id: e.id,
         envelopes: big,
     };
-    match c.client().submit(&req).await {
-        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::BatchTooLarge, "{a:?}"),
-        other => panic!("expected BatchTooLarge, got {other:?}"),
-    }
-    // The SDK splits the same envelopes instead of sending them as one batch.
-    assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
+    let r = c.client().submit(&req).await.expect("not refused for size");
+    assert_eq!(r.outcomes.len(), 7);
+    assert!(
+        r.outcomes.iter().all(|o| matches!(
+            o,
+            wardens_protocol::wire::SubmitOutcome::Refused {
+                error: AdmissionError::InvalidProof
+            }
+        )),
+        "{:?}",
+        r.outcomes
+    );
 
     let ballots = build_ballots(&e.keys, &votes).await;
     let r = submit_retrying(&c, &e, ballots.clone())
@@ -112,10 +121,30 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
             b
         })
         .collect();
+    // The batch carries the public envelopes; each proof is in the body the batch addresses.
+    let bare: Vec<_> = (public.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.validity_proof = None;
+            b
+        })
+        .collect();
     assert_eq!(
-        served.envelopes, public,
-        "the hub serves each envelope: public package, voter key, signature and proof"
+        served.envelopes, bare,
+        "the hub serves each envelope: public package, voter key and signature"
     );
+    assert_eq!(served.body_hashes.len(), public.len());
+    let max = wardens_protocol::body::max_body_len(&e.params);
+    for (hash, want) in served.body_hashes.iter().zip(&public) {
+        let bytes = c
+            .client()
+            .body(&e.id, hash, max)
+            .await
+            .unwrap()
+            .expect("the hub serves the body");
+        let got = wardens_protocol::body::open_body(&bytes, hash, None, max).unwrap();
+        assert_eq!(&got, want, "the body holds the envelope and its proof");
+    }
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -148,37 +177,25 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
     let mut ballots = build_ballots(&e.keys, &votes).await;
-    // A proof made for other bytes.
+    // A proof made for other bytes: every warden fails that body, so the hub refuses it with no
+    // offer (SPEC.md "Batches") and logs the others in batch 0.
     ballots[2].validity_proof = ballots[1].validity_proof.clone();
-    c.refused_by_custody(&e, ballots.clone()).await;
-    for i in 1..=3 {
-        assert_eq!(
-            stored_packages(&c, i),
-            0,
-            "warden {i} stored a refused batch"
+    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
+    let fates = c.settle(&e, ballots).await;
+    assert_eq!(
+        fates[2],
+        wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)
+    );
+    for k in [0, 1, 3] {
+        assert!(
+            matches!(fates[k], wardens_sdk::Fate::Logged { batch_no: 0, .. }),
+            "{fates:?}"
         );
     }
-    // Split until the bad envelope is offered alone (SPEC.md "Ingest queue"): the others are
-    // logged, the first of them in batch 0 (the log did not move), and it is refused.
-    let bad = wardens_sdk::receipt(&e.params, &ballots[2]).unwrap();
-    ballots.remove(2);
-    let r = submit_retrying(&c, &e, ballots).await.unwrap();
-    assert!(
-        r.fates
-            .iter()
-            .any(|f| matches!(f, wardens_sdk::Fate::Logged { batch_no: 0, .. })),
-        "{:?}",
-        r.fates
-    );
-    let fate = c
-        .sequencer()
-        .wait_logged(&e.params, &[bad], Duration::from_secs(120))
-        .await
-        .unwrap();
-    assert_eq!(
-        fate,
-        [wardens_sdk::Fate::Refused(AdmissionError::CustodyRefused)]
-    );
+    for i in 1..=3 {
+        assert!(!c.warden_holds(i, &bad), "warden {i} stored a refused body");
+        assert_eq!(stored_packages(&c, i), 3, "warden {i}");
+    }
     c.shutdown().await;
 }
 
@@ -226,45 +243,28 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
             |r| r.get(0),
         )
         .unwrap();
-    let (envelope, original) = wardens_hub::store::read_body(&hub_db, body).unwrap();
+    let bodies = wardens_hub::bodies::FileBodies::open(&c.hub_db_path());
+    let (envelope, original) = wardens_hub::store::read_body(&hub_db, &bodies, body).unwrap();
     let original = original.unwrap();
-    // A dishonest hub owns its database: the write-once triggers do not stop it.
-    hub_db
-        .execute_batch(
-            "DROP TRIGGER ballot_bodies_written_once; DROP TRIGGER ballot_body_parts_written_once",
-        )
-        .unwrap();
+    let hash = wardens_hub::store::batch_body_hashes(&hub_db, &e.id, 0).unwrap()[1];
+    let file = bodies.address(&e.id, &hash);
+    // A dishonest hub owns its disk: it rewrites the body file at the same address.
     let set_proof = |p: &[u8]| {
-        let all = [envelope.as_slice(), p].concat();
-        hub_db
-            .execute(
-                "DELETE FROM ballot_body_parts WHERE id >= ?1 * 4096 AND id < (?1 + 1) * 4096",
-                [body],
-            )
-            .unwrap();
-        for (k, part) in (0i64..).zip(all.chunks(4064)) {
-            hub_db
-                .execute(
-                    "INSERT INTO ballot_body_parts (id, bytes) VALUES (?1, ?2)",
-                    rusqlite::params![body * 4096 + k, part],
-                )
-                .unwrap();
-        }
-        hub_db
-            .execute(
-                "UPDATE ballot_bodies SET len = ?2 WHERE id = ?1",
-                rusqlite::params![body, all.len() as i64],
-            )
-            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, [envelope.as_slice(), p].concat()).unwrap();
     };
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
-    // Reconcile rounds try the catch-up; wait until two were refused, and none stored the batch.
+    // Reconcile rounds try the catch-up; the tampered body no longer hashes to its address, so
+    // each read of it from the hub is a fetch failure. Wait for two, and none stored the batch.
     wait_until(
         "two refused catch-ups",
         sc(Duration::from_secs(60)),
-        || async { (c.warden_metrics(3).batches_refused >= 2).then_some(()) },
+        || async {
+            let m = c.warden_metrics(3);
+            (m.body_fetch_failures(FetchSource::Hub, FetchFailure::Address) >= 2).then_some(())
+        },
     )
     .await;
     assert_eq!(

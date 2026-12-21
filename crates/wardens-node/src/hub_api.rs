@@ -1,5 +1,6 @@
-//! HTTP catch-up and reconciliation (D6.8, D7.0), and the catch-up fetch of this warden's own
-//! ciphertexts over its authenticated session. A trait so handlers are testable offline.
+//! HTTP catch-up and reconciliation (D6.8, D7.0), ballot bodies by address, and the catch-up
+//! fetch of this warden's own ciphertexts over its authenticated session. A trait so handlers
+//! are testable offline.
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +12,8 @@ use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo, ErrorCode,
-    FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse, ReadyResponse,
-    ReadyStatus, WardenToHub, decode, routes,
+    FETCH_TOKEN_HEADER, FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, WardenToHub, decode, hex32, routes,
 };
 
 use crate::error::NodeError;
@@ -27,6 +28,16 @@ pub struct FetchedCts {
     pub d_b: Digest,
     pub index: u8,
     pub cts: Vec<(Digest, Vec<u8>)>,
+}
+
+/// The body route's answer (SPEC.md "Body route"): the bytes, unchecked; 404; 410 once the
+/// proof was purged; 503 with its `Retry-After`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyAnswer {
+    Bytes(Vec<u8>),
+    NotFound,
+    Gone,
+    Busy { retry_after: Duration },
 }
 
 pub trait HubApi: Send + Sync {
@@ -92,6 +103,20 @@ pub trait HubApi: Send + Sync {
         n: u32,
         d_b: &Digest,
     ) -> impl Future<Output = Result<FetchedCts, NodeError>> + Send;
+    /// `GET /bodies/{hash}` with this member's fetch token, reading at most `max` bytes, and
+    /// with `exact` refusing another `Content-Length` before the read; the caller checks length
+    /// and address before it decodes anything.
+    fn body(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        max: usize,
+        exact: Option<usize>,
+        token: &[u8; 32],
+    ) -> impl Future<Output = Result<BodyAnswer, NodeError>> + Send;
+    /// Sends a warden-initiated frame on the live session (`EnvelopesChecked`); dropped
+    /// without one, as announcements are hints.
+    fn notify(&self, msg: WardenToHub);
 }
 
 /// Largest accepted `GET /log` response. The log carries every custody certificate (about
@@ -104,6 +129,8 @@ const MAX_LOG_BYTES: usize = 1 << 30;
 #[derive(Clone)]
 pub struct HttpHubApi {
     client: reqwest::Client,
+    /// Body reads: no redirect is followed, so the token goes to the hub only.
+    bodies: reqwest::Client,
     base: String,
     timeout: Duration,
     link: Arc<SessionLink>,
@@ -123,8 +150,10 @@ impl HttpHubApi {
             .timeout(timeout)
             .build()
             .map_err(|e| NodeError::Http(e.to_string()))?;
+        let bodies = body_client()?;
         Ok(HttpHubApi {
             client,
+            bodies,
             base: hub_url.trim_end_matches('/').to_string(),
             timeout,
             link: Arc::default(),
@@ -143,27 +172,14 @@ impl HttpHubApi {
 
     /// GET `path` with an explicit response limit.
     async fn get_limited(&self, path: &str, max: usize) -> Result<Vec<u8>, NodeError> {
-        let mut resp = self
+        let resp = self
             .client
             .get(format!("{}{path}", self.base))
             .send()
             .await
             .map_err(|e| NodeError::Unreachable(e.to_string()))?;
         let status = resp.status();
-        if resp.content_length().is_some_and(|n| n > max as u64) {
-            return Err(NodeError::Http("response body too large".into()));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| NodeError::Unreachable(e.to_string()))?
-        {
-            if body.len() + chunk.len() > max {
-                return Err(NodeError::Http("response body too large".into()));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_capped(resp, max).await?;
         if status.is_success() {
             return Ok(body);
         }
@@ -175,6 +191,118 @@ impl HttpHubApi {
             Err(_) => Err(NodeError::Http(format!("hub answered HTTP {status}"))),
         }
     }
+}
+
+/// Reads `resp`'s body, refusing more than `max` bytes.
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, NodeError> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(NodeError::Http("response body too large".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| NodeError::Unreachable(e.to_string()))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err(NodeError::Http("response body too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// A body read that sees no byte for this long ends (SPEC.md "Limits").
+pub(crate) const BODY_STALL: Duration = Duration::from_secs(10);
+/// Longest body read, however steadily the bytes come.
+pub(crate) const BODY_TOTAL: Duration = Duration::from_secs(60);
+
+/// The client of body reads: no redirect is followed, so the fetch token reaches only the
+/// configured source.
+pub(crate) fn body_client() -> Result<reqwest::Client, NodeError> {
+    reqwest::Client::builder()
+        .connect_timeout(BODY_STALL)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| NodeError::Http(e.to_string()))
+}
+
+/// How [`HttpHubApi`]'s body read reports [`BodyError::Wrong`] and [`BodyError::Stalled`], so
+/// the fetcher can label them.
+pub(crate) const HUB_WRONG_LENGTH: &str = "wrong body length: ";
+pub(crate) const HUB_STALLED: &str = "body read stalled";
+
+/// Why a body read gave no answer.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    /// The source sent another length than `exact`, or more than `max` bytes.
+    Wrong(String),
+    /// No byte for [`BODY_STALL`], or not complete within [`BODY_TOTAL`].
+    Stalled,
+    Failed(NodeError),
+}
+
+/// `GET url` with the fetch token, reading at most `max` bytes; with `exact`, a
+/// `Content-Length` other than it is refused before the body is read.
+pub(crate) async fn get_body(
+    client: &reqwest::Client,
+    url: &str,
+    token: &[u8; 32],
+    max: usize,
+    exact: Option<usize>,
+) -> Result<BodyAnswer, BodyError> {
+    let stalled = |_| BodyError::Stalled;
+    let unreachable = |e: reqwest::Error| BodyError::Failed(NodeError::Unreachable(e.to_string()));
+    let read = async {
+        let send = client
+            .get(url)
+            .header(FETCH_TOKEN_HEADER, hex32(token))
+            .send();
+        let mut resp = tokio::time::timeout(BODY_STALL, send)
+            .await
+            .map_err(stalled)?
+            .map_err(unreachable)?;
+        match resp.status().as_u16() {
+            200 => {}
+            404 => return Ok(BodyAnswer::NotFound),
+            410 => return Ok(BodyAnswer::Gone),
+            503 => {
+                let secs = (resp.headers().get("retry-after"))
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(RETRY_AFTER_SECS);
+                return Ok(BodyAnswer::Busy {
+                    retry_after: Duration::from_secs(secs),
+                });
+            }
+            s => {
+                return Err(BodyError::Failed(NodeError::Http(format!(
+                    "HTTP {s} to a body read"
+                ))));
+            }
+        }
+        if let Some(n) = resp.content_length()
+            && exact.map_or(n > max as u64, |e| n != e as u64)
+        {
+            return Err(BodyError::Wrong(format!("Content-Length {n}")));
+        }
+        let mut body = Vec::with_capacity(exact.unwrap_or(0).min(max));
+        loop {
+            let chunk = tokio::time::timeout(BODY_STALL, resp.chunk())
+                .await
+                .map_err(stalled)?
+                .map_err(unreachable)?;
+            let Some(chunk) = chunk else {
+                return Ok(BodyAnswer::Bytes(body));
+            };
+            if body.len() + chunk.len() > max {
+                return Err(BodyError::Wrong("body longer than announced".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+    };
+    tokio::time::timeout(BODY_TOTAL, read)
+        .await
+        .unwrap_or(Err(BodyError::Stalled))
 }
 
 impl HubApi for HttpHubApi {
@@ -272,5 +400,27 @@ impl HubApi for HttpHubApi {
                 "no session, or no answer to the ciphertext fetch in time".into(),
             )),
         }
+    }
+
+    async fn body(
+        &self,
+        id: &ElectionId,
+        hash: &Digest,
+        max: usize,
+        exact: Option<usize>,
+        token: &[u8; 32],
+    ) -> Result<BodyAnswer, NodeError> {
+        let url = format!("{}{}", self.base, routes::body(id, hash));
+        get_body(&self.bodies, &url, token, max, exact)
+            .await
+            .map_err(|e| match e {
+                BodyError::Wrong(m) => NodeError::Http(format!("{HUB_WRONG_LENGTH}{m}")),
+                BodyError::Stalled => NodeError::Unreachable(HUB_STALLED.into()),
+                BodyError::Failed(e) => e,
+            })
+    }
+
+    fn notify(&self, msg: WardenToHub) {
+        self.link.send_initiated(msg);
     }
 }

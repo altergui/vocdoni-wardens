@@ -140,6 +140,7 @@ fn pkg(tag: u8) -> PackageRow {
         cast_at: 0,
         bytes: vec![tag; 8],
         own_ct: vec![tag; 1088],
+        body_hash: None,
     }
 }
 
@@ -379,7 +380,7 @@ fn any_other_schema_version_is_refused() {
 /// package's bytes once per election.
 #[test]
 fn schema_7_to_13_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 17);
+    assert_eq!(NODE_SCHEMA_VERSION, 18);
     for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
@@ -479,6 +480,7 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
         exclusion_digest: [2; 32],
         counted_set_digest: [3; 32],
         sums_digest: [5; 32],
+        proofs_root: Some([6; 32]),
     };
     let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
     assert_eq!(b, Binding::Fresh);
@@ -653,58 +655,84 @@ fn the_voter_cap_lookup_is_voter_first() {
     );
 }
 
-/// SPEC.md "Admission-time complaints": the validated set holds max(2^16, 4N) packages; a
-/// resolved package leaves it and frees its room, and an offer that would pass the cap records
-/// none of its packages and is refused.
+/// Records `rows` of `eid` in one transaction, as the warden's record task does.
+fn record(conn: &mut rusqlite::Connection, eid: &[u8; 32], rows: &[VerifiedIn]) -> RecordedGroup {
+    let tx = conn.transaction().unwrap();
+    let out = record_verified(&tx, eid, rows, None).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+/// A body `tag` of `voter`, verified by an offer's fetch (no announcement).
+fn voter_row(tag: u8, voter: u8, cast_at: u64) -> VerifiedIn {
+    VerifiedIn {
+        pkg_digest: [tag; 32],
+        body_hash: [tag ^ 0xFF; 32],
+        voter_id: [voter; 32],
+        cast_at,
+        verified_at: 1,
+        ann_seq: None,
+        package: vec![tag; 8],
+    }
+}
+
+/// SPEC.md "Bounds" (rewritten from the `validated_cap` / `ValidatedFull` cap, which the bound
+/// replaces): pre-verifications stop at `2 × ANNOUNCE_WINDOW` rows of an election, a resolved
+/// package leaves the set and frees its room, and nothing over the bound is written.
 #[test]
-fn the_validated_set_is_capped_and_resolution_frees_room() {
-    assert_eq!(validated_cap(1), MIN_VALIDATED);
-    assert_eq!(validated_cap(1 << 15), 1 << 17);
+fn the_verified_set_is_bounded_and_resolution_frees_room() {
+    assert_eq!(VERIFIED_SET_BOUND, 32_768);
     let dir = tmpdir("validated_cap");
     let eid = [8u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let cap = MIN_VALIDATED;
-    let digest = |i: u64| {
+    let row = |i: u64| {
         let mut d = [0u8; 32];
         d[..8].copy_from_slice(&i.to_be_bytes());
-        d
+        // One body per voter: the voter id is the digest.
+        VerifiedIn {
+            pkg_digest: d,
+            body_hash: d,
+            voter_id: d,
+            cast_at: 0,
+            verified_at: 1,
+            ann_seq: Some(0),
+            package: vec![1; 4],
+        }
     };
-    // One package per voter here: the voter id is the digest.
-    let record = |conn: &mut rusqlite::Connection, ds: &[[u8; 32]]| {
-        let tx = conn.transaction().unwrap();
-        let rows: Vec<ValidatedIn> = ds.iter().map(|d| (*d, *d, 0)).collect();
-        record_validated(&tx, &eid, &rows, cap)?;
-        tx.commit().unwrap();
-        Ok::<_, StoreError>(())
-    };
-    let full: Vec<[u8; 32]> = (0..cap).map(digest).collect();
-    record(&mut conn, &full).unwrap();
-    // Already recorded packages take no more room.
-    record(&mut conn, &full[..3]).unwrap();
-    let fresh = [digest(cap), digest(cap + 1)];
-    assert!(matches!(
-        record(&mut conn, &fresh),
-        Err(StoreError::ValidatedFull { cap: c }) if c == cap
-    ));
+    let full: Vec<VerifiedIn> = (0..VERIFIED_SET_BOUND).map(row).collect();
+    let out = record(&mut conn, &eid, &full);
+    assert!(out.outcomes.iter().all(|o| *o == Recorded::Held));
+    // Held already: no more room taken.
+    assert_eq!(
+        record(&mut conn, &eid, &full[..3]).outcomes,
+        vec![Recorded::Held; 3]
+    );
+    let fresh = [row(VERIFIED_SET_BOUND), row(VERIFIED_SET_BOUND + 1)];
+    assert_eq!(
+        record(&mut conn, &eid, &fresh).outcomes,
+        vec![Recorded::OverBound; 2]
+    );
     let held = |conn: &rusqlite::Connection| count(conn, "SELECT COUNT(*) FROM validated");
-    assert_eq!(held(&conn), cap as i64, "nothing of the refused offer");
-    resolve_quarantined(&mut conn, &eid, &full[..1]).unwrap();
-    assert!(
-        matches!(
-            record(&mut conn, &fresh),
-            Err(StoreError::ValidatedFull { .. })
-        ),
+    assert_eq!(
+        held(&conn),
+        VERIFIED_SET_BOUND as i64,
+        "nothing over the bound"
+    );
+    resolve_quarantined(&mut conn, &eid, &[full[0].pkg_digest]).unwrap();
+    assert_eq!(
+        record(&mut conn, &eid, &fresh).outcomes,
+        vec![Recorded::Held, Recorded::OverBound],
         "one freed, two asked"
     );
-    resolve_quarantined(&mut conn, &eid, &full[1..2]).unwrap();
-    record(&mut conn, &fresh).unwrap();
-    assert!(all_validated(&conn, &eid, &fresh).unwrap());
-    assert!(!all_validated(&conn, &eid, &full[..1]).unwrap());
-    assert_eq!(held(&conn), cap as i64);
-}
-
-fn voter_row(tag: u8, voter: u8, cast_at: u64) -> ValidatedIn {
-    ([tag; 32], [voter; 32], cast_at)
+    let found = held_bodies(
+        &conn,
+        &eid,
+        &[(fresh[0].pkg_digest, fresh[0].body_hash)],
+        false,
+    )
+    .unwrap();
+    assert_eq!(found[0].as_ref().map(|h| h.verified_at), Some(Some(1)));
+    assert_eq!(held(&conn), VERIFIED_SET_BOUND as i64);
 }
 
 fn validated_of(conn: &rusqlite::Connection, voter: u8) -> Vec<u8> {
@@ -717,54 +745,72 @@ fn validated_of(conn: &rusqlite::Connection, voter: u8) -> Vec<u8> {
         .collect()
 }
 
-/// SPEC.md "Admission-time complaints": a voter keeps its K = 4 most recently validated packages,
-/// one more evicts the least recent and a re-validation refreshes one without a new row, so one
-/// voter's revotes never fill a backstop that other voters still fit.
+/// SPEC.md "Bounds": a voter keeps its K = 4 most recently verified bodies, one more evicts the
+/// least recent; the same body verified again takes no new row, and the ack of a package makes
+/// it the voter's most recent, so one voter's revotes never take more than K rows.
 #[test]
 fn the_validated_set_keeps_k_per_voter_and_evicts_the_least_recent() {
     assert_eq!(VALIDATED_PER_VOTER, 4);
-    assert_eq!(validated_cap(1 << 15), VALIDATED_PER_VOTER << 15);
     let dir = tmpdir("validated_per_voter");
     let eid = [9u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let cap = VALIDATED_PER_VOTER + 1;
-    let record = |conn: &mut rusqlite::Connection, rows: &[ValidatedIn]| {
-        let tx = conn.transaction().unwrap();
-        record_validated(&tx, &eid, rows, cap)?;
-        tx.commit().unwrap();
-        Ok::<_, StoreError>(())
-    };
     let v = 1u8;
     record(
         &mut conn,
+        &eid,
         &[1, 2, 3, 4].map(|t| voter_row(t, v, u64::from(t))),
+    );
+    assert_eq!(validated_of(&conn, v), vec![1, 2, 3, 4]);
+    let again = record(&mut conn, &eid, &[voter_row(1, v, 1)]);
+    assert_eq!((again.outcomes, again.evicted), (vec![Recorded::Held], 0));
+    assert_eq!(
+        validated_of(&conn, v),
+        vec![1, 2, 3, 4],
+        "held already, no new row"
+    );
+    // Its ack refreshes 1.
+    let pkg = PackageRow {
+        digest: [1; 32],
+        voter_id: [v; 32],
+        nonce: Some([1; 32]),
+        cast_at: 1,
+        bytes: vec![1; 8],
+        own_ct: vec![1; 1088],
+        body_hash: Some([1 ^ 0xFF; 32]),
+    };
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[0xAA; 32],
+        &[0xD0; 32],
+        &[pkg],
+        u32::MAX,
     )
     .unwrap();
-    assert_eq!(validated_of(&conn, v), vec![1, 2, 3, 4]);
-    record(&mut conn, &[voter_row(1, v, 1)]).unwrap();
     assert_eq!(
         validated_of(&conn, v),
         vec![2, 3, 4, 1],
-        "1 refreshed, no new row"
+        "1 refreshed by its ack"
     );
-    record(&mut conn, &[voter_row(5, v, 5)]).unwrap();
+    assert_eq!(record(&mut conn, &eid, &[voter_row(5, v, 5)]).evicted, 1);
     assert_eq!(validated_of(&conn, v), vec![3, 4, 1, 5], "2 evicted");
-    // An older cast_at validated last is still the most recent.
-    record(&mut conn, &[voter_row(6, v, 0)]).unwrap();
+    // An older cast_at verified last is still the most recent.
+    record(&mut conn, &eid, &[voter_row(6, v, 0)]);
     assert_eq!(validated_of(&conn, v), vec![4, 1, 5, 6]);
-    // Many revotes of one voter, in one offer and in many, take K rows only.
-    let many: Vec<ValidatedIn> = (10..40).map(|t| voter_row(t, v, 9)).collect();
-    record(&mut conn, &many).unwrap();
+    // Many revotes of one voter, in one group and in many, take K rows only.
+    let many: Vec<VerifiedIn> = (10..40).map(|t| voter_row(t, v, 9)).collect();
+    record(&mut conn, &eid, &many);
     for t in 40..60 {
-        record(&mut conn, &[voter_row(t, v, 9)]).unwrap();
+        record(&mut conn, &eid, &[voter_row(t, v, 9)]);
     }
     assert_eq!(validated_of(&conn, v), vec![56, 57, 58, 59]);
-    record(&mut conn, &[voter_row(100, 2, 0)]).unwrap();
-    assert!(matches!(
-        record(&mut conn, &[voter_row(101, 3, 0)]),
-        Err(StoreError::ValidatedFull { .. })
-    ));
-    assert!(validated_of(&conn, 3).is_empty(), "rolled back");
+    record(&mut conn, &eid, &[voter_row(100, 2, 0)]);
+    assert_eq!(
+        validated_of(&conn, 2),
+        vec![100],
+        "another voter keeps its own"
+    );
 }
 
 /// SPEC.md "Ballot order": a commit, by `BatchCommitted` or by catch-up, drops its voters'
@@ -774,7 +820,6 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     let dir = tmpdir("validated_commit");
     let eid = [10u8; 32];
     let mut conn = node_with_election(&dir, eid);
-    let tx = conn.transaction().unwrap();
     let rows = [
         voter_row(1, 1, 10),
         voter_row(2, 1, 20),
@@ -782,8 +827,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         voter_row(4, 2, 5),
         voter_row(5, 3, 7),
     ];
-    record_validated(&tx, &eid, &rows, u64::MAX).unwrap();
-    tx.commit().unwrap();
+    record(&mut conn, &eid, &rows);
     let row = |tag: u8, voter: u8, cast_at: u64| PackageRow {
         digest: [tag; 32],
         voter_id: [voter; 32],
@@ -791,6 +835,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         cast_at,
         bytes: vec![tag; 8],
         own_ct: vec![tag; 1088],
+        body_hash: None,
     };
     // Voter 1's package 2 commits: 1 and 2 go, the newer 3 stays.
     let genesis = [0xAA; 32];
@@ -833,7 +878,13 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     .unwrap();
     assert!(validated_of(&conn, 2).is_empty());
     assert_eq!(validated_of(&conn, 3), vec![5]);
-    assert!(all_validated(&conn, &eid, &[[3; 32], [5; 32]]).unwrap());
+    let left = held_bodies(
+        &conn,
+        &eid,
+        &[([3; 32], [3 ^ 0xFF; 32]), ([5; 32], [5 ^ 0xFF; 32])],
+        false,
+    );
+    assert!(left.unwrap().iter().all(Option::is_some));
 }
 
 /// Bytes of the warden database and its journal.
@@ -1073,6 +1124,7 @@ fn pkg_n(i: u32) -> PackageRow {
         cast_at: 0,
         bytes: i.to_le_bytes().repeat(2),
         own_ct: vec![1; 1088],
+        body_hash: None,
     }
 }
 
@@ -1293,7 +1345,8 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
     )
     .unwrap();
     drop(conn);
-    assert_eq!(check_upgrade(&path).unwrap(), "schema 17: nothing to do");
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
+    downgrade_to_17(&path).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch("DROP TABLE election_policies; PRAGMA user_version = 16;")
@@ -1310,13 +1363,185 @@ fn bodies_go_back_to_package_blobs_and_read_the_same() {
         .unwrap();
     assert_eq!(blobs, 2);
     drop(c);
-    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 17"));
+    assert!(check_upgrade(&path).unwrap().starts_with("schema 15 to 18"));
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
     assert_eq!(
         package_bytes(&conn, &eid, 0, 1).unwrap(),
         Some(2u32.to_le_bytes().repeat(2))
     );
+}
+
+/// A schema 17 file as that build wrote it, holding one verified election in `state`, a
+/// committed package and a cached freeze ack.
+fn v17_file(name: &str, state: &str) -> PathBuf {
+    let path = tmpdir(name).join("warden.db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        c.execute_batch(ddl).unwrap();
+    }
+    let eid = verified_election(&c, state);
+    c.execute_batch(&format!(
+        "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, voters)
+             VALUES (x'{e}', 0, x'{z}', x'{z}', 1, 1, 1);
+         INSERT INTO package_bodies (id, election_id, pkg_digest, bytes) VALUES (1, x'{e}', x'{z}', x'01');
+         INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, cast_at, body_id)
+             VALUES (x'{e}', 0, 0, x'{z}', x'{z}', 0, 1);
+         INSERT INTO freeze_ack (election_id, freeze, message) VALUES (x'{e}', x'00', x'0a');
+         PRAGMA user_version = 17;",
+        e = wardens_protocol::wire::hex32(&eid),
+        z = wardens_protocol::wire::hex32(&[0u8; 32]),
+    ))
+    .unwrap();
+    path
+}
+
+/// Inserts the verified election of [`params_fixture`] in `state`; returns its id.
+fn verified_election(c: &rusqlite::Connection, state: &str) -> [u8; 32] {
+    let mut p = params_fixture();
+    p.flags = wardens_protocol::params::FLAG_VERIFIED;
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, ?2, x'00', 1, x'00', 0, ?3, 0)",
+        params![p.election_id.as_slice(), p.canonical(), state],
+    )
+    .unwrap();
+    p.election_id
+}
+
+fn columns(c: &rusqlite::Connection, table: &str) -> Vec<String> {
+    c.prepare(&format!(
+        "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+    ))
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// Warden migration 17 to 18 (spec "Compatibility and rollout"): refused while an election is
+/// live, the file byte for byte as it was; once it is finished, the new columns come and the
+/// cached messages of the old protocol go.
+#[test]
+fn schema_18_migration_refused_with_a_live_election() {
+    let path = v17_file("migrate_17_live", "voting");
+    let before = std::fs::read(&path).unwrap();
+    match open(&path) {
+        Err(StoreError::Schema(m)) => {
+            assert!(m.contains("schema 17 to 18 refused"), "{m}");
+            assert!(m.contains("not finished (1 such)"), "{m}");
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 18);
+    assert!(columns(&conn, "packages").contains(&"body_hash".to_string()));
+    for c in ["body_hash", "body_id", "verified_at", "ann_seq"] {
+        assert!(columns(&conn, "validated").contains(&c.to_string()), "{c}");
+    }
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM packages"), 1);
+    assert!(
+        conn.execute("DELETE FROM freeze_ack", []).is_ok(),
+        "nothing left to delete is fine"
+    );
+    conn.execute(
+        "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (x'07', x'00', x'00')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute("DELETE FROM freeze_ack", []).is_err(),
+        "append-only again"
+    );
+}
+
+/// `warden check-upgrade` on a schema 17 file: names the live election and changes nothing; a
+/// file whose elections are all finished is reported as the migration that would run.
+#[test]
+fn check_upgrade_17_to_18_names_a_live_election_and_changes_nothing() {
+    let path = v17_file("check_17_live", "ready");
+    let before = std::fs::read(&path).unwrap();
+    let eid = wardens_protocol::wire::hex32(&[7u8; 32]);
+    match check_upgrade(&path) {
+        Err(StoreError::Schema(m)) => {
+            assert!(m.contains("schema 17 to 18 refused"), "{m}");
+            assert!(m.contains(&eid), "{m}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let m = check_upgrade(&path).unwrap();
+    assert!(m.contains("schema 17 to 18"), "{m}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "still untouched");
+}
+
+/// `warden downgrade-schema 17`: refused while an election is live; then exactly the schema 17
+/// columns of `packages` and `validated`, the verified set's 17 columns kept, a body only the
+/// set held deleted, and the next open migrates again.
+#[test]
+fn downgrade_18_to_17_drops_the_new_columns() {
+    let dir = tmpdir("downgrade_18");
+    let path = dir.join("warden.db");
+    let conn = open(&path).unwrap();
+    let eid = wardens_protocol::wire::hex32(&verified_election(&conn, "voting"));
+    drop(conn);
+    match downgrade_to_17(&path) {
+        Err(StoreError::Schema(m)) => assert!(m.contains("not finished"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 18);
+    conn.execute_batch(&format!(
+        "UPDATE elections SET hub_state = 'finished';
+         INSERT INTO package_bodies (id, election_id, pkg_digest, bytes)
+             VALUES (5, x'{eid}', x'{eid}', x'01');
+         INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq, body_hash, body_id, verified_at, ann_seq)
+             VALUES (x'{eid}', x'02', x'03', 4, 1, x'05', 5, 6, 7);"
+    ))
+    .unwrap();
+    drop(conn);
+    downgrade_to_17(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(user_version(&conn), 17);
+    let fresh = rusqlite::Connection::open_in_memory().unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        fresh.execute_batch(ddl).unwrap();
+    }
+    for table in ["packages", "validated"] {
+        assert_eq!(columns(&conn, table), columns(&fresh, table), "{table}");
+    }
+    let indexes = |c: &rusqlite::Connection| -> Vec<String> {
+        c.prepare("SELECT name FROM sqlite_schema WHERE type IN ('index', 'trigger') ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(indexes(&conn), indexes(&fresh));
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM validated WHERE seq = 1 AND cast_at = 4"
+        ),
+        1
+    );
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_bodies"), 0);
+    drop(conn);
+    assert_eq!(user_version(&open(&path).unwrap()), 18);
 }
 
 /// A fixture policy (ν = 3) whose signed `ballot_rules` name proof suite `suite`.
@@ -1367,7 +1592,7 @@ fn a_live_legacy_suite_election_refuses_the_start() {
         let named = |m: &str| m.contains(&id) && m.contains("suite b6c5 (1 such)");
         match (check_upgrade(&path), refused) {
             (Err(StoreError::Schema(m)), true) => assert!(named(&m), "{m}"),
-            (Ok(m), false) => assert_eq!(m, "schema 17: nothing to do"),
+            (Ok(m), false) => assert_eq!(m, "schema 18: nothing to do"),
             (other, _) => panic!("{suite:02x?}: {other:?}"),
         }
         match (open(&path), refused) {
@@ -1380,8 +1605,54 @@ fn a_live_legacy_suite_election_refuses_the_start() {
                 .unwrap()
                 .execute("UPDATE elections SET hub_state = 'finished'", [])
                 .unwrap();
-            assert_eq!(check_upgrade(&path).unwrap(), "schema 17: nothing to do");
+            assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
             open(&path).unwrap();
         }
     }
+}
+
+/// Refusal order: a schema 17 file is refused for any unfinished election before the suite is
+/// read, so a live legacy-suite one is named "not finished"; once finished the file moves to 18
+/// and the suite check passes it.
+#[test]
+fn a_live_legacy_suite_election_at_schema_17_is_refused_as_unfinished() {
+    let p = policy_under(wardens_ballot::params::LEGACY_PROOF_SUITES[1]);
+    let path = tmpdir("legacy_suite_v17").join("warden.db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    for ddl in [NODE_SCHEMA, NODE_SCHEMA_15, NODE_SCHEMA_16, NODE_SCHEMA_17] {
+        c.execute_batch(ddl).unwrap();
+    }
+    let eid = p.wardens.election_id;
+    c.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, ?2, x'00', 1, x'00', 0, 'ready', 0)",
+        params![eid.as_slice(), p.wardens.canonical()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO election_policies (election_id, policy) VALUES (?1, ?2)",
+        params![eid.as_slice(), p.encode()],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA user_version = 17;").unwrap();
+    drop(c);
+    let before = std::fs::read(&path).unwrap();
+    for refusal in [check_upgrade(&path).map(|_| ()), open(&path).map(|_| ())] {
+        match refusal {
+            Err(StoreError::Schema(m)) => assert!(
+                m.contains("schema 17 to 18 refused")
+                    && m.contains("not finished (1 such)")
+                    && !m.contains("suite"),
+                "{m}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE elections SET hub_state = 'finished'", [])
+        .unwrap();
+    assert_eq!(user_version(&open(&path).unwrap()), 18);
+    assert_eq!(check_upgrade(&path).unwrap(), "schema 18: nothing to do");
 }

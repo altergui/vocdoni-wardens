@@ -121,9 +121,9 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let (ex, census, csp) = (&n.ex, hex32(&n.census.eid()), hex32(&n.csp.eid()));
 
     let info = ex.ok("/info", "/info").await;
-    assert_eq!(info["protocolVersion"], 13);
+    assert_eq!(info["protocolVersion"], 14);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 22);
+    assert_eq!(info["hubSchemaVersion"], 23);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
         (3.into(), 3.into())
@@ -1175,6 +1175,18 @@ async fn no_explorer_answer_holds_a_ciphertext() {
     }
     let doc = ex.raw("/openapi.json").await;
     bodies.push(("/openapi.json".into(), doc.raw, doc.body));
+    // The body route too: a stored body is the envelope and its proof, never a ciphertext.
+    for (i, x) in b.iter().enumerate() {
+        let hash = wardens_protocol::body::body_hash(
+            &wardens_protocol::body::body_bytes(&org.public(x)).unwrap(),
+        );
+        let (status, raw) = c.http.get(&routes::body(&org.eid(), &hash)).await;
+        assert!(status == 200 || status == 404, "body {i}: {status}");
+        if i < 2 {
+            assert_eq!(status, 200, "a logged body is served");
+        }
+        bodies.push((format!("body route {i}"), raw, Value::Null));
+    }
     let covered: BTreeSet<&str> = answers
         .iter()
         .map(|(r, _)| *r)

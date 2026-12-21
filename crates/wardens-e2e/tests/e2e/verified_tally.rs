@@ -302,7 +302,11 @@ async fn verified_tally_and_voter_receipts() {
     ));
     let mut no_proofs = data.clone();
     no_proofs.data.batches[0][1].validity_proof = None;
-    assert_eq!(audit(&no_proofs), Err(VerifyError::MissingBallotProofs));
+    // Proofs are bound by the freeze's body hashes: a stripped proof no longer matches its body.
+    assert!(matches!(
+        audit(&no_proofs),
+        Err(VerifyError::BadBody { .. } | VerifyError::BodyMissing { .. })
+    ));
     // Every logged ballot's voter signature is checked, with or without a validator.
     let mut forged = data.clone();
     forged.data.batches[0][1].voter_sig = data.data.batches[0][2].voter_sig.clone();
@@ -573,16 +577,40 @@ pub async fn request_without(
         req.manifest.manifest_head,
         req.readys.iter().flat_map(|r| r.digests().copied()),
     );
-    let logged = logged(c, e).await;
-    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
+    let log: Vec<LoggedPackage> = logged(c, e).await.iter().map(|(p, _)| *p).collect();
     let counted = wardens_protocol::tally::counted_set(&e.params, &log, &req.set.as_set()).unwrap();
-    req.counted_set_digest = counted_set_digest(&e.id, &counted);
+    counting(c, e, req, &counted).await
+}
+
+/// `req` claiming `counted` as its counted set: its digest, commitment sums and proofs root all
+/// recomputed over those packages, so only a check against the log and `X` can refuse it.
+pub async fn counting(
+    c: &Cluster,
+    e: &Election,
+    mut req: wardens_protocol::freeze::FreezeRequest,
+    counted: &[LoggedPackage],
+) -> wardens_protocol::freeze::FreezeRequest {
+    let logged = logged(c, e).await;
+    req.counted_set_digest = counted_set_digest(&e.id, counted);
     let mut sums = wardens_protocol::tally::CommitmentSums::new(&e.params);
     for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
         let pkg = wardens_protocol::package::parse_package(&e.params, bytes).unwrap();
         sums.add(&pkg).unwrap();
     }
     req.sums_digest = sums.digest(&e.id);
+    // The proofs root binds the counted packages' body hashes, read from the hub's database.
+    let hub_db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
+    let mut hashes = std::collections::BTreeMap::new();
+    for entry in c.client().log(&e.id).await.unwrap().entries {
+        let hs = wardens_hub::store::batch_body_hashes(&hub_db, &e.id, entry.batch_no).unwrap();
+        for (pos, h) in (0u32..).zip(hs) {
+            hashes.insert((entry.batch_no, pos), h);
+        }
+    }
+    let pairs = counted
+        .iter()
+        .map(|p| (p.digest, hashes[&(p.batch_no, p.position)]));
+    req.proofs_root = wardens_protocol::proofs::ProofsTree::new(pairs).root();
     req
 }
 
@@ -620,9 +648,11 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
     }
     let mut resurrected: Vec<LoggedPackage> = last.into_values().collect();
     resurrected.sort_by_key(|p| (p.batch_no, p.position));
-    let mut attacked = stored.clone();
-    attacked.counted_set_digest = counted_set_digest(&e.id, &resurrected);
+    // Its sums and proofs root are those of the set it claims, as the hub's own attack sends
+    // them: the refusal comes from the counted set alone.
+    let attacked = counting(&c, &e, stored.clone(), &resurrected).await;
     assert_ne!(attacked.counted_set_digest, stored.counted_set_digest);
+    assert_ne!(attacked.proofs_root, stored.proofs_root);
     for i in 1..=3 {
         match c
             .inject_push(

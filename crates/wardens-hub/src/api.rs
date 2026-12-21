@@ -21,14 +21,14 @@ use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse, BatchResponse,
-    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
-    CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
-    ExtendResponse, ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES,
-    MAX_BODY_BYTES, ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus,
-    QueueStatus, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
-    SubmitOutcome, SubmitResponse, SumsResponse, WardenInfo, WardensResponse, batch_bytes,
-    parse_hex32, peek_envelope_count, routes,
+    self, AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchDigestsResponse, CensusResponse,
+    CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse, CreateElection,
+    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse,
+    ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
+    ManifestResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, PackageStatus, QueueStatus,
+    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, SubmitOutcome,
+    SubmitResponse, SumsResponse, WardenInfo, WardensResponse, batch_public_bytes, parse_hex32,
+    peek_envelope_count, routes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -37,7 +37,10 @@ use crate::store::{EnqueueJob, Enqueued, QueueIn};
 use crate::worker::{ElectionCmd, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
+mod bodies;
 mod groups;
+
+pub use bodies::{BodyGate, BodySeats};
 
 /// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
 /// with the `POST`s (under `write_cors`) and the warden WebSocket, which never carries CORS headers.
@@ -65,6 +68,7 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::METADATA, get(get_metadata))
         .route(routes::WARDENS, get(get_wardens))
         .route(routes::GROUPS, get(groups::get_groups))
+        .route(routes::BODY, get(bodies::get_body))
         .nest(crate::explorer::PREFIX, crate::explorer::router())
         // Inside the layer, so a browser can read it.
         .fallback(no_route);
@@ -388,11 +392,7 @@ fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> 
 /// [`ok_heavy`] of a value already encoded.
 fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> ApiResult {
     let len = body.len();
-    let rate = app.config.heavy_write_rate.max(1);
-    let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
-    let end = tokio::time::Instant::now()
-        + app.config.heavy_write_timeout
-        + std::time::Duration::from_secs(secs);
+    let end = write_deadline(app, len);
     let headers = [
         (
             header::CONTENT_TYPE,
@@ -401,6 +401,23 @@ fn ok_heavy_bytes(app: &AppState, body: Vec<u8>, seat: OwnedSemaphorePermit) -> 
         (header::CONTENT_LENGTH, HeaderValue::from(len)),
     ];
     Ok((headers, heavy_body(body, end, seat)).into_response())
+}
+
+/// When a response of `len` bytes that holds a seat must be written by: `heavy_write_timeout`
+/// plus its size at `heavy_write_rate`.
+fn write_deadline(app: &AppState, len: usize) -> tokio::time::Instant {
+    let rate = app.config.heavy_write_rate.max(1);
+    let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
+    tokio::time::Instant::now()
+        + app.config.heavy_write_timeout
+        + std::time::Duration::from_secs(secs)
+}
+
+/// A response body of `bytes` that holds `seat` until hyper took its last frame, the client is
+/// gone or the write deadline of its size passed (the body route's seats).
+pub(crate) fn seated_body<S: Send + 'static>(app: &AppState, bytes: Vec<u8>, seat: S) -> Body {
+    let end = write_deadline(app, bytes.len());
+    heavy_body(bytes, end, seat)
 }
 
 /// The frames of a heavy response not yet taken by hyper, and whether the writer gave up.
@@ -420,9 +437,10 @@ impl HeavyFeed {
 /// A body fed `body` by a writer task, the only owner of `body`: each frame is a copy, so a
 /// frame hyper still holds pins 64 KiB, not the response. At `end` the writer drops the queued
 /// frame, `body` and `seat` together, and the body yields an error so hyper ends the connection.
-fn heavy_body<B>(body: B, end: tokio::time::Instant, seat: OwnedSemaphorePermit) -> Body
+fn heavy_body<B, S>(body: B, end: tokio::time::Instant, seat: S) -> Body
 where
     B: AsRef<[u8]> + Send + 'static,
+    S: Send + 'static,
 {
     use std::sync::atomic::Ordering;
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
@@ -772,9 +790,9 @@ async fn submit_batch(
         .check(&app, &eid, count, close_cap)
         .map_err(|e| before_end(e, end))?;
     let req: SubmitBatch = decode_body(bytes).await?;
-    // Every batch is served back with keys, signatures and a certificate: cap a request by
-    // bytes so that no batch formed from the queue is refused for its size, in both modes.
-    let bytes = batch_bytes(&req.envelopes);
+    // Every batch is served back with keys, signatures and a certificate, its proofs apart in
+    // bodies: cap a request by those bytes so that no batch formed from the queue is too large.
+    let bytes = batch_public_bytes(&req.envelopes);
     if bytes > MAX_BATCH_BYTES {
         return Err(err(
             ErrorCode::BatchTooLarge,
@@ -1296,12 +1314,14 @@ async fn get_batch(
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
     let seat = heavy_read(&app, &headers).await?;
-    let (entry, envelopes) = app
+    // The same fields as `/packages`: the envelopes without proofs and their body hashes.
+    let bodies = app.bodies.clone();
+    let body = app
         .db
-        .query(move |c| store::batch(c, &eid, n))
+        .query(move |c| store::batch_packages_wire(c, &*bodies, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok_heavy(&app, &BatchResponse { entry, envelopes }, seat)
+    ok_heavy_bytes(&app, body, seat)
 }
 
 async fn get_batch_packages(
@@ -1315,9 +1335,10 @@ async fn get_batch_packages(
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
     let seat = heavy_read(&app, &headers).await?;
     // Encoded by the store: a stored envelope goes out as stored (SPEC.md "Ingest queue").
+    let bodies = app.bodies.clone();
     let body = app
         .db
-        .query(move |c| store::batch_packages_wire(c, &eid, n))
+        .query(move |c| store::batch_packages_wire(c, &*bodies, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
     ok_heavy_bytes(&app, body, seat)
@@ -1333,12 +1354,25 @@ async fn get_batch_digests(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, digests) = app
+    let (entry, digests, body_hashes) = app
         .db
-        .query(move |c| store::batch_digests(c, &eid, n))
+        .query(move |c| {
+            let Some((entry, digests)) = store::batch_digests(c, &eid, n)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                entry,
+                digests,
+                store::batch_body_hashes(c, &eid, n)?,
+            )))
+        })
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    let mut resp = ok(&BatchDigestsResponse { entry, digests })?;
+    let mut resp = ok(&BatchDigestsResponse {
+        entry,
+        digests,
+        body_hashes,
+    })?;
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -1458,7 +1492,8 @@ async fn get_sums(State(app): State<AppState>, Path(id): Path<String>) -> ApiRes
     ok(&SumsResponse { sums })
 }
 
-/// Membership of a package digest in the frozen counted set, or its absence.
+/// Membership of a package digest in the frozen counted set, or its absence; a member of a
+/// protocol 14 freeze comes with its body's address and proofs path.
 async fn get_counted(
     State(app): State<AppState>,
     Path((id, digest)): Path<(String, String)>,
@@ -1466,12 +1501,23 @@ async fn get_counted(
     let eid = parse_id(&id)?;
     let digest = parse_hex32(&digest)
         .map_err(|_| err(ErrorCode::BadRequest, "digest must be 64 hex digits"))?;
-    let proof = app
+    let (proof, body) = app
         .db
-        .query(move |c| store::counted_proof(c, &eid, &digest))
+        .query(move |c| {
+            let Some(proof) = store::counted_proof(c, &eid, &digest)? else {
+                return Ok(None);
+            };
+            let body = match &proof {
+                wardens_protocol::counted::CountedProof::Member(path) => {
+                    store::counted_body(c, &eid, &digest, path.position)?
+                }
+                wardens_protocol::counted::CountedProof::Absent { .. } => None,
+            };
+            Ok(Some((proof, body)))
+        })
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "no frozen counted set"))?;
-    ok(&CountedProofResponse { proof })
+    ok(&CountedProofResponse { proof, body })
 }
 
 async fn get_complaint(

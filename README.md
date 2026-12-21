@@ -143,26 +143,42 @@ through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk);
 [`wardens-cli`](#cli), verifies. A binary refuses a database schema it does not know and never
 replaces it; never replace a warden or its database while an election it serves is live
 ([versions](SPEC.md#132-signals-timeouts-and-versions)). This hub migrates a database of schema 16
-to 21 to schema 22 on start (19 to 20 moves queued and held ballots into bodies, a progress line
-per 64 MiB; 22 adds the policy table and drops the report-based tally's one table, `exclusion_reports`), and this
-warden a schema 14 to 16 one to 17. Both refuse to start, naming the first election and their
-count, while the file holds an election that is not finished or one without the verified flag:
-finish them with the previous build or wipe the data directory (`wardens-hub --check-upgrade` and
-`warden check-upgrade --data-dir ...` show the same refusal without changing the file). Schema 22
-(hub) and 17 (warden) do not go back: the downgrade commands for them are not provided and refuse.
-The previous hub release cannot open schema 22; older steps are in
+to 22 to schema 23 on start (19 to 20 moves queued and held ballots into bodies, a progress line
+per 64 MiB; 22 adds the policy table and drops the report-based tally's one table,
+`exclusion_reports`; 23 moves every ballot body into its own file, 64 MiB a transaction, and
+re-encodes the stored freezes without `proofs_root`), and this warden a schema 14 to 17 one to 18
+(each package's body address and the verified set). Both refuse to start, naming the first
+election and their count, while the file holds an election that is not finished or one without
+the verified flag: finish them with the previous build or wipe the data directory
+(`wardens-hub --check-upgrade` and `warden check-upgrade --data-dir ...` show the same refusal
+without changing the file). Schema 23 goes back to 22 only while no election was created at 23
+(`wardens-hub --downgrade-schema 22`), and a warden's 18 to 17 while no election is live
+(`warden downgrade-schema 17`, [Rollback](SPEC.md#65-ingest-queue)); 22 and 17 do not go back.
+The previous hub release cannot open schema 23; older steps are in
 [versions](SPEC.md#132-signals-timeouts-and-versions). Never replace a warden's `warden.db`. The
-hub, every warden, the SDKs and the web apps speak protocol 13 together. Upgrade only while no
+hub, every warden, the SDKs and the web apps speak protocol 14 together. Upgrade only while no
 election is in `KeyCeremony`, `Closing` or `Tallying` and none is within `tally_deadline` of its
 `end`; then stop the hub, upgrade every warden, start the hub, and deploy the web apps.
 Before a hub rollout, run `wardens-hub --check-upgrade --data-dir ...` (stopped) to see the
-migration ahead. A starting hub listens at once: `/v1/health` answers 200 with
+migration ahead. The step to 23 first hashes every ballot body in one transaction: it reads every
+body once, shows no progress on `/v1/health` meanwhile, and a stop starts it over. It refuses,
+leaving the file at 22, if two bodies of one election hold the same bytes or a package logged
+inline has the bytes of a body row; `--check-upgrade` names either, and such a file stays with
+the previous release. A starting hub listens at once: `/v1/health` answers 200 with
 `"status":"starting"` or `"migrating"` and the current step (rows done and total where known)
 while every other route answers 503 `Unavailable`, so a health check on any 200 survives a long
 migration; `{"status":"ok"}` means ready. The hub logs the step every 10 s.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
+Besides `hub.db` it holds `bodies/`, one write-once file per ballot body (envelope and proof):
+`bodies/<election hex>/<aa>/<body_hash hex>`, `<body_hash hex>.env` once the purge dropped its
+proof, and a `tmp/` per election that the start-up clears. Back up `hub.db` and `bodies/`
+together, with the hub stopped. `wardens-hub --data-dir ... --check-bodies [election]` (stopped)
+hashes every body file against its address, checks the length of every `.env` file, lists files
+without a row and rows without a file, and exits non-zero if it finds any
+([Ingest queue](SPEC.md#65-ingest-queue)). `--downgrade-schema 22` moves the bodies back into
+`hub.db`.
 
 Browsers read the hub only if its operator allows their origin, and write to it only if the
 operator allows that too. The flags are repeatable and take `*` or a bare `http(s)://host[:port]`;
@@ -175,6 +191,16 @@ without them the hub sends no CORS header at all:
 | `--heavy-reads N` | Census, log and batch responses served at once (default 4, at least 1); `N / 2` of the seats are kept for requests without an `Origin` header, so browser pages cannot take them. Best effort, not a security boundary |
 
 [Explorer API](SPEC.md#135-explorer-api) has the CORS rules.
+
+Ballot bodies (a ballot's envelope and proof, by address) and the batches formed from verified
+rows have their own flags:
+
+| Flag | Effect |
+|---|---|
+| `--ready-wait-ms N` | The oldest queued ballot is offered anyway this long after its announcement when fewer than q members reported it verified (default 2000) |
+| `--body-reads N` | Body reads served at once to requests without a member's fetch token, and to a member's beyond its 16 seats per election (default 8) |
+| `--body-read-rate BYTES` | Bytes per second of those reads, for the whole hub, while an election takes ballots or drains its queue (default 16 MiB/s) |
+| `--body-read-rate-idle BYTES` | The same rate at other times (default: unlimited) |
 
 ### Retention, disk space and metrics
 
@@ -226,6 +252,25 @@ target/release/warden policy --data-dir $D/w1 --election <election id hex>  # wh
 ```
 
 `crates/wardens-daemons/tests/smoke.rs` runs one election on these entry points.
+`warden run --body-mirror <url>` (repeatable) names caches of the hub's body route, tried in
+order before the hub; each must be `https` unless its host is loopback, or the warden refuses to
+start. A mirror that serves a wrong body or stalls is skipped for a while, and the hub is always
+the last source ([Limits](SPEC.md#155-limits)).
+
+Running a caching mirror. Any HTTP cache in front of the hub works if it:
+
+- serves `GET /v1/elections/{id}/bodies/{body_hash}` under the URL given to `--body-mirror`, and
+  forwards a miss to the hub with the request's `wardens-fetch` header, which carries the
+  warden's seats on the body route;
+- honours the hub's `Cache-Control` (a logged body is `immutable`, one not yet logged expires
+  within the hour) and never caches an error;
+- collapses concurrent misses of one address into one hub request, since every warden asks for
+  every body;
+- is reached over `https`, or on loopback on the warden's own host, so the token is not sent in
+  the clear.
+
+The warden checks every body against its address, so a mirror can delay a body but not change it.
+
 [Binaries and the ballot policy](SPEC.md#133-binaries-and-the-ballot-policy) lists the extra flags
 and the creation order; size `--proving-slots` and the deadlines from [The
 residual](SPEC.md#105-the-residual). The tally deadline can be extended by the organizer up to 24 h
@@ -381,7 +426,12 @@ before `start`, records any shard closed early.
 is printed as JSON, and the exit code is 0 for `verified` (for a receipt: verified and counted), 1
 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. A
 receipt whose params are not the election's signed params is `incomplete` (2), never `refuted`:
-receipts are unsigned. `verify` checks every ballot proof by default; `--no-proofs` skips that and the report says so. The CLI has no command
+receipts are unsigned. `verify` checks the ballot proof of every counted package by default, read
+from the body route and bound by the freeze's `proofs_root`; `--no-proofs` skips that and the
+report says so. A counted body the hub no longer serves gives `incomplete` with `errorCode`
+`body_missing` (2), and a body other than the one the freeze bound `refuted` with `substituted`
+(1). `bodiesBoundByFreeze` is `false` for an election frozen before protocol 14, whose bodies
+the freeze does not bind. The CLI has no command
 to create elections, vote or issue credentials: use the SDKs.
 
 ## Explorer

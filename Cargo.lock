@@ -3131,6 +3131,7 @@ version = "0.1.0"
 dependencies = [
  "rand 0.10.4",
  "rusqlite",
+ "serde_json",
  "tokio",
  "wardens-ballot",
  "wardens-circuit",
@@ -3140,6 +3141,7 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
+ "wardens-sdk-wasm",
 ]
 
 [[package]]
